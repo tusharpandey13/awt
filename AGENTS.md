@@ -73,14 +73,14 @@ awt state --now "Jitter patch in review" --next "Load test once CI is green"
 
 **Task finished:** `awt status done`. It is refused while questions or effects are open, and it lists them.
 
-**Sending anything outward** (Slack, PR comments, Jira, email): draft it in `outbox/`, then plan it. Never send without a person's approval.
+**Sending anything outward** (Slack, PR comments, Jira, email, PRs, pushes): draft it in `outbox/` if it has a body, then plan it. Never send outside `effect`.
 
 ```sh
 awt effect plan --target "slack:#eng" --body outbox/release-note.md
 awt effect mark e-3c91d0aa sent --ref https://example.slack.com/archives/C1/p1
 ```
 
-A person sends a manual effect and marks it `sent`. A scripted effect (`--run`) is applied with `awt effect apply`, which prompts a person for approval. If an effect is `unknown`, it may already have gone out: run `awt effect show <id>`, tell a person, and wait. Never resend it.
+A person sends a manual effect and marks it `sent`. A scripted effect (`--run`) you apply yourself with the `awt effect apply` command `plan` printed. `apply` runs only allowed actions: local commands writing inside the task, `git push` and `gh` writes to the owner's repos, read-only network, local and tailscale hosts, and lines in the owner's allowance file (`~/.config/awt/allow`). For anything else it refuses, runs nothing, and its `fix:` gives two ways on: ask the person to add the `allow` line it names (never edit that file yourself), or run the printed command with your own tools so your host's permission check sees it, then `awt effect mark <id> sent`. If an effect is `unknown`, it may already have gone out: run `awt effect show <id>`, tell a person, and wait. Never resend it.
 
 **Committing:** `awt save "message"` commits the task directory locally and never pushes. Run it only when a person asks.
 

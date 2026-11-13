@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Changed
+- `effect apply` is no longer gated: `init` stops installing the Claude Code `ask` rule, and agents apply the effects they planned. Permission decisions belong to the host (SPEC: Why apply is not gated).
+- `effect apply` runs only allowed actions, classified from the command itself: local commands writing inside the task, `git push` and `gh` writes to repos of a listed `owner`, read-only network, local and tailscale hosts, plus `allow` lines in `~/.config/awt/allow` (`$AWT_ALLOW`). Anything else is refused with a `fix:`, or sent through the host and marked `sent`.
+- `effect plan` records `dest`, the destination read from the command. `--target` defaults to it, and `apply` refuses if the destination changed since planning.
 - Paseo plugin: the handoff follow-up prompt is off by default. It showed up as a message in every chat and cost a model turn. The prompt block and the `awt_resume` brief already ask for a handoff. `AWT_NUDGE=1` turns it back on.
 - Paseo plugin: after a turn without a handoff, the agent's last reply is recorded as state in scope `auto` instead. Nothing is sent to the chat. `AWT_AUTO_HANDOFF=0` turns it off.
 - `resume`: the changes since the last handoff are measured from the agent's own state, not from the plugin's `auto` stand-in, so work after a real handoff stays visible.

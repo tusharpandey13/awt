@@ -64,6 +64,7 @@ Links beat copies. `./awt ref <url> --title "..."` records a link, and `--no-acc
 - **Skipped handoffs still show.** The brief lists the files and commits changed since the last handoff, so the next session sees what happened even if the last one recorded nothing.
 - **The brief has a fixed size.** It stays under 4,400 characters however large the task grows (5,200 for a node in a tree). Everything else is one `./awt find` away.
 - **Outbound work is recorded before it runs.** Each effect can be claimed only once. A send that times out becomes `unknown` and is never retried automatically, because it may have gone through.
+- **No second permission prompt.** Agents apply their own planned sends; whether an action may happen at all is your host's call (Claude Code permissions, auto mode, your allow list). Because `apply` runs the command where the host can't see it, it runs only allowed actions: local writes inside the task, `git push` and `gh` to repos you list as yours, read-only network, local and tailscale hosts, plus whatever you add to `~/.config/awt/allow`. Anything else is handed back to run through the host.
 - **Parallel agents are safe.** Every write is a single atomic append, with no locks to go stale.
 
 ## Big work: the node tree
@@ -107,13 +108,13 @@ curl -fsSLO https://github.com/tusharpandey13/awt/releases/latest/download/relay
 ./relay run docs/relay.plan.json
 ```
 
-Ask your agent to split the work and write the plan, then run it yourself. Each unit is a fresh `claude -p` session that starts from `./awt resume --scope <unit>` and reads only the files it needs. Units run in dependency order, in parallel where possible. A failed check retries once at higher effort, then blocks only the units that depend on it. Run it again after a fix or a plan edit, and finished units are skipped. Workers can't approve a send, so that stays with you. `./relay help` has the plan format.
+Ask your agent to split the work and write the plan, then run it yourself. Each unit is a fresh `claude -p` session that starts from `./awt resume --scope <unit>` and reads only the files it needs. Units run in dependency order, in parallel where possible. A failed check retries once at higher effort, then blocks only the units that depend on it. Run it again after a fix or a plan edit, and finished units are skipped. Workers plan sends and apply one only when their unit says to. `./relay help` has the plan format.
 
 The tradeoff is lost context between workers: each knows only what the files say. Work that needs one mind, such as a hard debugging session, should stay in one session. Workers run with the tools in the plan and no sandbox unless the plan's `settings` turns it on, so give them only what they need.
 
 ## Limits
 
-- **It stops accidents, not a determined agent.** The `ask` rule that makes Claude Code prompt before `./awt effect apply` comes from `.claude/settings.json`, and Claude Code matches on command text. An agent that runs a script or `bash -c` isn't stopped by it, and neither is one in a tool that doesn't read that file. If an agent holds credentials to anything high-stakes, also use your harness's OS sandbox.
+- **It stops accidents, not a determined agent.** The action policy reads the planned command and refuses what it can't classify, but an agent can always run a command outside awt; your host's permissions decide that. If an agent holds credentials to anything high-stakes, also use your harness's OS sandbox.
 - **It can't record what an agent never mentions.** A decision made in chat and never written down stays in chat.
 - **Secret scanning is pattern-based.** It catches common token formats and will miss others.
 - **Use a local disk.** Atomic appends aren't guaranteed on network drives or synced folders, and `./awt doctor` warns about them.

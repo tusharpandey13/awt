@@ -1,6 +1,6 @@
 # Example session
 
-This is the output of a real run: real Claude Sonnet sessions and workers, in a small demo repo, sandboxed with no network. Three things differ from everyday use:
+This is the output of a real run: real Claude Sonnet sessions and workers, in a small demo repo, sandboxed with no network. It was recorded before `effect apply` stopped asking for approval: today the agent applies its own planned effects, and `apply` runs only allowed actions (see Action policy in SPEC.md). Three things differ from everyday use:
 
 - The person's messages were scripted in advance.
 - `claude -p` can't prompt, so the send commands were run directly in a terminal instead of being approved in a prompt.

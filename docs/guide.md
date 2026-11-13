@@ -71,9 +71,16 @@ The id is the one `plan` printed. `./awt list effects` shows it as `sent`. Finis
 ./awt effect apply e-1a2b3c4d --target "jira:PK-142"
 ```
 
-(`post-jira-comment` is your own command.) Run `effect show` first. It prints the command, the body and the history.
+(`post-jira-comment` is your own command.) `effect show` prints the command, the body, the history and whether the action is allowed.
 
-**The approval prompt.** In Claude Code, `init` adds a rule so `./awt effect apply` asks you first. The prompt shows the `apply` command line: the id and target. It does not show the `--run` command or the body. Read those with `effect show` before you approve. The rule only works in Claude Code, only with `.claude/settings.json` in place, and only for commands it can match as text. An agent that runs a script around it isn't stopped. See Limits in the README.
+**No approval prompt.** Agents apply their own planned effects. Whether an action may happen is your host's decision (Claude Code permissions, auto mode), and a second prompt there only repeats it. But `apply` runs the command inside awt, where the host sees only `awt effect apply <id>`, so `apply` runs only allowed actions: local commands writing inside the task, `git push` and `gh` writes to repos of an `owner` you list, read-only network, and local or tailscale hosts. Your own additions go in `~/.config/awt/allow` (or `$AWT_ALLOW`):
+
+```
+owner your-github-login
+allow post-jira-comment *
+```
+
+`post-jira-comment` is not built in, so the example above needs that `allow` line. Without it, `apply` refuses, runs nothing, and its `fix:` names the line to add, or tells the agent to run the command through its host and then `mark ... sent`. `./awt doctor` reports the file. SPEC.md has the full list and the reasoning.
 
 **`unknown`.** The send may have happened. Causes: the command failed, timed out, failed its `--verify`, or the process crashed. `awt` never retries. Check the real destination, then:
 
