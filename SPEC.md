@@ -71,7 +71,7 @@ Ids: prefix plus 8 random hex characters (`d-7f3a9c21`). Prefixes: `d` decision,
 | `ref` | `target` 1000, `title` 120, `kind`, `why` 200 optional, `access` (`ok` or `none`), plus `path` and `branch` for `kind=repo` |
 | `capture` | `path`, `from` 40, `title` 120, `ref` optional 1000, `sha` |
 | `doc` | `path`, `action` (`supersede`), `by_doc` new path, `why` 200 optional |
-| `effect` | `id`, `step`, plus fields below |
+| `effect` | `id`, `step`, plus fields below (`dest` 400: where the command goes, derived at plan time) |
 
 ### Reading
 
@@ -130,45 +130,94 @@ A message, comment, doc or edit leaving this machine.
 planned --apply--> claimed --exit 0 and verify passes--> sent
    |  \                |
    |   \               +--non-zero exit, failed verify, timeout, crash--> unknown
-   |    mark sent (manual effects only) --> sent                            |
+   |    mark sent (sent by hand) -----> sent                            |
    | mark dropped                         mark not-sent: attempt+1, planned-+
    v                                      mark sent: sent ------------------+
 dropped
 ```
 
-`effect plan --target T [--body FILE] [--run CMD] [--class additive|overwrite] [--snapshot CMD] [--verify CMD] [--after ID]... [--again] [--why T]`
+`effect plan [--target T] [--body FILE] [--run CMD] [--class additive|overwrite] [--snapshot CMD] [--verify CMD] [--after ID]... [--again] [--why T]`
 
-- `--target` is free text such as `slack:#eng` or `jira:TKT-1`, cap 200. One of `--body` or `--run` is required. `--body` must be a regular file inside the root; `outbox/` is the convention.
+- `--target` is free text such as `slack:#eng` or `jira:TKT-1`, cap 200: a label for people, proving nothing about what runs. One of `--body` or `--run` is required. `--body` must be a regular file inside the root; `outbox/` is the convention.
+- With `--run`, `plan` classifies the commands (see Action policy) and records `dest`, the destinations the command itself names (`github.com/OWNER/REPO` for `git push` and `gh`, the host for `curl`, `ssh`, `scp`, `local:PATH` for a local remote), when there are any. `--target` may then be left out and defaults to `dest`; with no `dest` it is required. The output names the action kinds and `dest`, or, when an action is not allowed, why and the two ways forward that `apply` would print.
 - No `--run` means **manual**: a person sends it. `apply` refuses and prints the body path and the `mark` command. This is the normal case for Slack when the agent has no access.
 - `--class` defaults to `additive`. `overwrite` without `--snapshot` is refused.
 - `key = sha256(target, run, body sha, class, nonce)`. `nonce` is empty unless `--again` sets a random one.
 - Same key as an existing effect: print its id and state, exit 0, write nothing. If that effect is `dropped`, refuse with fix `--again`.
 - A new plan on a target with an open `unknown` effect is refused unless `--again`.
 - `--after` ids must exist. Output includes the exact next command, quoted with `shlex`.
+- `dest` is not part of the key.
 
 `effect apply ID --target T`
 
 1. Refuse unless state is `planned`, `--target` equals the effect's target, every `--after` effect is `sent`, and a body file's sha still matches (fix: plan again).
-2. With `--snapshot`: run it, store stdout in `.awt/blobs/<sha256>`. Empty stdout, non-zero exit or a timeout aborts with nothing consumed. `--timeout` below 1 is a usage error (exit 2).
-3. Re-read the log; abort if the effect is no longer `planned` (for example dropped during the snapshot). Create `.awt/claims/<key>.<attempt>` with `O_EXCL`. Losing means someone else is sending: exit 1.
-4. Emit `step: claimed` with `attempt`, `host`, `pid`, `timeout` (the whole time budget in seconds).
-5. Run `sh -c CMD` in the root with `AWT_BODY` (absolute path) and `AWT_TARGET` set, stdout and stderr to `.awt/runs/<id>.<attempt>.log`, timeout `--timeout` seconds (default 300).
-6. Exit 0: run `--verify` if present. Everything passes: emit `step: sent`. Otherwise emit `step: unknown` with the reason and exit 1. Never retry automatically.
+2. Classify `--run`, `--snapshot` and `--verify` again (the allowance file or a git remote may have changed). Any part not allowed: refuse with nothing run and nothing consumed; the `fix:` names the `allow` line to propose and where the file is, and the command with the root, `AWT_BODY` and `AWT_TARGET` to run by hand. If the effect has a `dest` and the command now resolves to a different one (a remote was repointed), refuse with fix: mark it dropped and plan again.
+3. With `--snapshot`: run it, store stdout in `.awt/blobs/<sha256>`. Empty stdout, non-zero exit or a timeout aborts with nothing consumed. `--timeout` below 1 is a usage error (exit 2).
+4. Re-read the log; abort if the effect is no longer `planned` (for example dropped during the snapshot). Create `.awt/claims/<key>.<attempt>` with `O_EXCL`. Losing means someone else is sending: exit 1.
+5. Emit `step: claimed` with `attempt`, `host`, `pid`, `timeout` (the whole time budget in seconds).
+6. Run `sh -c CMD` in the root with `AWT_BODY` (absolute path) and `AWT_TARGET` set, stdout and stderr to `.awt/runs/<id>.<attempt>.log`, timeout `--timeout` seconds (default 300).
+7. Exit 0: run `--verify` if present. Everything passes: emit `step: sent`. Otherwise emit `step: unknown` with the reason and exit 1. Never retry automatically.
 
 `effect mark ID sent|not-sent|dropped [--ref URL] [--why T]`
 
-Legal only as drawn. `sent` from `planned` is manual effects only. `not-sent` emits `step: planned` with `attempt+1`. Refuse any mark while the effect is `claimed` and the recorded pid is alive on this host.
+Legal only as drawn. `sent` from `planned` is for effects a person or the host sends by hand: manual effects, and `--run` effects whose commands are not allowed now (the host ran the printed command through its own permission check). An allowed `--run` effect goes through `apply`. For a `--run` effect the mark row carries `via: hand`, and `load()` accepts `sent` from `planned` only for manual effects or rows with `via: hand` (anything else is quarantined). Whether the action was allowed is checked by the verb, since the allowance file is not in the log. `not-sent` emits `step: planned` with `attempt+1`. Refuse any mark while the effect is `claimed` and the recorded pid is alive on this host.
 
-`effect show ID` prints every field, state, attempt history, body path and body.
+`effect show ID` prints every field, the current verdict of the action policy (`action: allowed (kinds, to dest)` or `action: not allowed: reason; fix`), state, attempt history, body path and body.
 
-State derivation in `load()`: `claimed` with no outcome reads as `unknown`, unless the pid is alive on this host and the claim is younger than its `timeout` plus a 30 s margin (a reused pid cannot hold an effect forever), when it reads as `claimed`. `planned` with an existing claim file for the current attempt reads as `unknown` (crash between steps 3 and 4). Two `claimed` rows with the same attempt read as `conflict`, shown in the brief until marked. Effect rows other than `planned` for an unknown id are quarantined.
+State derivation in `load()`: `claimed` with no outcome reads as `unknown`, unless the pid is alive on this host and the claim is younger than its `timeout` plus a 30 s margin (a reused pid cannot hold an effect forever), when it reads as `claimed`. `planned` with an existing claim file for the current attempt reads as `unknown` (crash between steps 4 and 5). Two `claimed` rows with the same attempt read as `conflict`, shown in the brief until marked. Effect rows other than `planned` for an unknown id are quarantined.
+
+### Why apply is not gated
+
+`apply` needs no approval, and an agent may apply the effects it planned. Earlier versions installed a Claude Code `ask` rule on `awt effect apply` and told agents never to apply. That made awt a second permission system, and it never said what the gate protected.
+
+awt is record keeping that runs behind the work. What the effect machinery buys is bookkeeping: a send is recorded before it runs, it is claimed exactly once, the same send is deduplicated, and a crash or timeout leaves `unknown` rather than a silent retry. None of that needs a person in the loop.
+
+Whether an action may happen at all is a permission decision, and the host already makes it: Claude Code's permission rules and auto mode, Paseo's permission hooks, the owner's allow list. A gate inside the recorder asks a second time about actions the owner has already allowed (a `git push` to their own repo, a `gh workflow run`, a PR), and so it trains people to approve prompts without reading them. One gate, in the host, is better than two.
+
+The real risk is narrower and is handled where it lives. `apply` runs the planned command inside awt, so the host's permission check sees only `awt effect apply <id>`, never the command. Approving `apply` by default must not become a way around the host. So `apply` runs only commands awt can classify as allowed actions (below); anything else it refuses and hands back, to be run through the host, which then checks the real command. The policy is not a sandbox: it stops a hurried agent from sending something the owner never allowed, it does not stop a hostile one (rule 1). An agent with credentials to anything high-stakes still needs the host's OS sandbox.
+
+### Action policy
+
+Every simple command in `--run`, `--snapshot` and `--verify` must be allowed, or `apply` refuses. Classification reads the command, never `--target`.
+
+Parsing: the command is split with `shlex` (POSIX, punctuation characters, newlines read as `;`) into simple commands at `;`, `&&`, `||`, `|`, `|&`. Refused outright, whatever the allowance file says (except `allow *`): command substitution, backticks, process substitution, here-docs, subshells, `&` background jobs and any other shell operator. A command too complex to classify belongs in a script the owner allows by name. Redirections (`>`, `>>`, `&>`, `>&FILE`, `<>`) are writes: built-in actions may only write inside the task root, `$AWT_BODY` or `/dev/null`. `cd DIR` changes the directory later commands are checked in. Anything unparseable is refused.
+
+Built-in allowed actions:
+
+| Kind | Commands |
+|---|---|
+| `local` | `true false : echo printf sleep exit test [ cat head tail wc grep sort uniq diff cmp date jq`, and `mkdir touch cp tee` with every path inside the task root; `cd` |
+| `git-push` | `git [-C DIR] push` with only `-u --set-upstream --tags --follow-tags -q -v -n --dry-run --atomic --porcelain --no-verify --all`, no refspec starting with `+` or `:`. The remote named, or every remote when none is named, must have push URLs that are local paths, local or tailscale hosts, or `github.com/OWNER/...` with OWNER listed as an `owner`. Force, delete and mirror pushes need an `allow` line |
+| `gh` | `gh pr create comment edit ready review`, `gh issue create comment edit close reopen`, `gh workflow run`, `gh run rerun cancel`, on repos of a listed owner. The repo is `-R`/`--repo`; without it, every git remote of the directory and every `https://github.com/...` argument must pass, since gh may pick `upstream` |
+| `read` | `gh pr view list checks diff status`, `gh issue view list`, `gh run view list watch`, `gh repo view`, `gh workflow list view`, `gh release view list`, `gh api` without `-X --method -f -F --field --raw-field --input`; `curl` GET or HEAD to any host, with only listed read options (`-sSfLIikvg`, `-H -A -m -w -u -e -o --url` and their long forms; `-o` inside the root; no value starting with `@`); `git status log diff show rev-parse ls-remote fetch` |
+| `local-net` | `curl` with any listed option, including `-d -F --json -T -X`, when every URL host is local: `localhost`, `*.localhost`, `*.local`, `*.ts.net`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, tailscale `100.64.0.0/10`, `::1`, `fc00::/7`, `fe80::/10`. `ssh` (options `-TtqvnNC46 -p -i -l`) and `scp` (`-rpqCv46BO -P -i -l`, a local destination inside the root) to such hosts. Host names are not resolved, so an ssh alias needs an `allow` line |
+
+Everything else, including `sh`, `bash`, `env`, `xargs`, `sudo`, scripts by path, leading `VAR=value` assignments and words with `$` where a path, URL or host is checked, is not built in.
+
+**Allowance file.** `AWT_ALLOW`, else `${XDG_CONFIG_HOME:-~/.config}/awt/allow`: owned by the person, outside every task directory and every repo, read on each `plan`, `apply`, `show`, `mark` and `doctor`. UTF-8 lines; blank lines and lines starting with `#` are ignored:
+
+```
+# GitHub logins and orgs whose repos are the owner's (git push, gh writes)
+owner tusharpandey13
+# a simple command matching a pattern is allowed: * matches anything, and "cmd *" also matches cmd alone
+allow gh pr merge *
+allow post-jira-comment *
+allow ssh mybox *
+# allow * alone turns the policy off: apply runs any command
+```
+
+A pattern is matched with `fnmatch` against the simple command's words joined by single spaces (quotes removed, redirections included); it allows that simple command only, never the operators around it. Any other line is ignored and reported by `doctor`. A missing or unreadable file means built-in actions only.
+
+The file grows by proposal: a refusal's `fix:` names the `allow` line that would cover the command (its first word and up to two lowercase subcommand words, then ` *`) and the file's path. The agent passes that to the person, for example with `awt ask`; the person decides and edits the file. Agents never edit it: it sits outside the task root, so hosts that ask before writing outside the project ask then too.
+
+The other way forward is the host: run the printed command with the agent's normal tools, where the host's permission check sees it, then `effect mark ID sent`. That is how a manual effect works, and the trade is the same: without `apply` there is no claim, so a crash between the send and the `mark` leaves the effect `planned`.
 
 ## doctor
 
 Prints one `ok`, `warn` or `fail` line per check, and exits 1 on any `fail`. It tests behaviour rather than inspecting files.
 
 - `fail`: Python below 3.9; no task root; a real `O_APPEND` and `O_EXCL` probe in `.awt/` fails; `AGENTS.md` lacks the awt block; `./awt resume --hook` run as a subprocess prints no brief.
-- `warn`: quarantined rows, with their line numbers; the path contains `iCloud`, `Dropbox`, `OneDrive` or `Google Drive`, or is a network mount; `CLAUDE.md` in the directory or an ancestor; `.claude/settings.json` lacks the awt hook or `ask` rule; `awt` is not executable; a git remote exists (task data would be pushed if committed, so check it is private); open `unknown` or `conflict` effects.
+- `warn`: quarantined rows, with their line numbers; the path contains `iCloud`, `Dropbox`, `OneDrive` or `Google Drive`, or is a network mount; `CLAUDE.md` in the directory or an ancestor; `.claude/settings.json` lacks the awt hook; the allowance file has lines that are neither `owner` nor `allow` (they are ignored); `awt` is not executable; a git remote exists (task data would be pushed if committed, so check it is private); open `unknown` or `conflict` effects.
 
 ## save
 
@@ -205,8 +254,8 @@ Everything about this task lives here. Keep records with `./awt`. Never hand-edi
 **Anything leaving this machine** (message, comment, PR, ticket edit, published doc) goes through the outbox. Never send it directly.
 
 1. Write the draft in `outbox/`.
-2. `./awt effect plan --target "slack:#eng" --body outbox/x.md`. Add `--run '<cmd>'` only if a command can send it.
-3. Stop and show the person. They send it or approve `./awt effect apply`. Then `./awt effect mark <id> sent`.
+2. `./awt effect plan --target "slack:#eng" --body outbox/x.md`. Add `--run '<cmd>'` if a command sends it.
+3. With `--run`, run the `apply` command `plan` printed (allowed actions only, else read its `fix:`). No `--run`: a person sends it, then `./awt effect mark <id> sent`.
 
 Effect state `unknown` means it may have been sent. Never resend, use `--again` or mark it. Ask a person.
 
@@ -236,14 +285,11 @@ Workspace for one piece of agent-operated work, managed by [awt](https://github.
     "SessionStart": [
       { "hooks": [ { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/awt resume --hook" } ] }
     ]
-  },
-  "permissions": {
-    "ask": [ "Bash(./awt effect apply *)", "Bash(awt effect apply *)" ]
   }
 }
 ```
 
-Do not add an `Edit` deny rule for `.awt/`: Claude Code merges those into the OS sandbox, which then stops `awt` writing its own log. A chaos run confirmed this. Hand edits are handled by quarantine.
+There is no permission rule for `effect apply`: see Why apply is not gated. Do not add an `Edit` deny rule for `.awt/`: Claude Code merges those into the OS sandbox, which then stops `awt` writing its own log. A chaos run confirmed this. Hand edits are handled by quarantine.
 
 ## Node tree
 
@@ -417,7 +463,7 @@ The tree-form `AGENTS.md` block, written at the root and in every task node, is 
 
 ## relay
 
-`relay`: separate optional script, not needed for normal use, and its verbs do not count against the `awt` limit. It replaces a long-lived orchestrator agent, whose idle context is rewritten on every cache miss, with a script and short-lived workers. `relay help` documents the plan format and is the contract for it. Rules: a worker starts from `./awt resume --scope <unit>` and file pointers; a check command decides pass or fail where one exists; a failed unit retries once at higher effort and then blocks only its dependents; finished units are skipped unless edited; workers never approve effects.
+`relay`: separate optional script, not needed for normal use, and its verbs do not count against the `awt` limit. It replaces a long-lived orchestrator agent, whose idle context is rewritten on every cache miss, with a script and short-lived workers. `relay help` documents the plan format and is the contract for it. Rules: a worker starts from `./awt resume --scope <unit>` and file pointers; a check command decides pass or fail where one exists; a failed unit retries once at higher effort and then blocks only its dependents; finished units are skipped unless edited; workers plan effects and apply one only when their unit says to send it, under the same action policy.
 
 `resume --scope S` puts scope S first in the State section and measures changes from its newest row.
 
