@@ -70,6 +70,11 @@ class Ctx:
         os.makedirs(base)
         s.home = os.path.join(base, "home")
         os.makedirs(s.home)
+        # chaos attacks the exactly-once machinery with throwaway shell commands, so the owner allows every command here;
+        # the action policy itself is covered by tests/test_policy.py
+        s.allow = os.path.join(s.home, "allow")
+        with open(s.allow, "w") as g:
+            g.write("allow *\n")
 
     def fail(s, msg):
         with s.lock:
@@ -95,7 +100,7 @@ class Ctx:
 
     def env(s, **over):
         e = {k: v for k, v in os.environ.items() if k in ("PATH", "TMPDIR", "LANG", "LC_ALL")}
-        e.update(HOME=s.home, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="c", GIT_AUTHOR_EMAIL="c@x",
+        e.update(HOME=s.home, AWT_ALLOW=s.allow, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="c", GIT_AUTHOR_EMAIL="c@x",
                  GIT_COMMITTER_NAME="c", GIT_COMMITTER_EMAIL="c@x", PYTHONDONTWRITEBYTECODE="1", GIT_TERMINAL_PROMPT="0")
         for k, v in over.items():
             if v is None:

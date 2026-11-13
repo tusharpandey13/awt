@@ -347,7 +347,7 @@ class Review(test_tree.TreeBase):
         self.assertEqual(keys["notes"], {"ts", "by", "id", "text"})
         self.assertEqual(keys["state"], {"ts", "by", "scope", "now", "next"})
         self.assertEqual(keys["refs"], {"ts", "by", "target", "title", "kind", "why", "access", "path", "branch", "key"})
-        self.assertEqual(keys["effects"], {"ts", "by", "id", "target", "why", "body", "run", "state", "attempt"})
+        self.assertEqual(keys["effects"], {"ts", "by", "id", "target", "dest", "why", "body", "run", "state", "attempt"})
         for sect in ("context", "docs", "outbox", "misc"):
             for r in json.loads(self.ok("list", sect, "--json", root=n).stdout):
                 self.assertEqual(set(r), {"path", "title"})

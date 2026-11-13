@@ -2,7 +2,7 @@
 import sys
 sys.dont_write_bytecode = True
 sys.path[:] = [p for p in sys.path if p and p != sys.path[0]]
-import argparse, datetime, errno, fcntl, hashlib, json, os, re, shlex, shutil, signal, socket, subprocess, time
+import argparse, datetime, errno, fcntl, fnmatch, hashlib, ipaddress, json, os, re, shlex, shutil, signal, socket, subprocess, time, urllib.parse
 
 VERSION = "0.2.0"
 HOST = socket.gethostname()
@@ -21,7 +21,7 @@ CAPS = {
     "answer.text": 400, "ref.target": 1000, "ref.title": 120, "ref.why": 200, "ref.kind": 40, "ref.branch": 200,
     "capture.from": 40, "capture.title": 120, "capture.ref": 1000, "doc.why": 200, "effect.target": 200,
     "effect.why": 200, "effect.reason": 200, "effect.ref": 1000, "effect.run": 1000, "effect.snapshot": 1000,
-    "effect.verify": 1000, "node.name": 60, "node.key": 200, "ref.key": 200,
+    "effect.verify": 1000, "effect.dest": 400, "node.name": 60, "node.key": 200, "ref.key": 200,
 }
 REQ = {
     "task": ["goal", "done_means"], "status": ["status"], "state": ["now", "next"], "note": ["id", "text"],
@@ -70,8 +70,8 @@ Everything about this task lives here. Keep records with `./awt`. Never hand-edi
 **Anything leaving this machine** (message, comment, PR, ticket edit, published doc) goes through the outbox. Never send it directly.
 
 1. Write the draft in `outbox/`.
-2. `./awt effect plan --target "slack:#eng" --body outbox/x.md`. Add `--run '<cmd>'` only if a command can send it.
-3. Stop and show the person. They send it or approve `./awt effect apply`. Then `./awt effect mark <id> sent`.
+2. `./awt effect plan --target "slack:#eng" --body outbox/x.md`. Add `--run '<cmd>'` if a command sends it.
+3. With `--run`, run the `apply` command `plan` printed (allowed actions only, else read its `fix:`). No `--run`: a person sends it, then `./awt effect mark <id> sent`.
 
 Effect state `unknown` means it may have been sent. Never resend, use `--again` or mark it. Ask a person.
 
@@ -104,9 +104,6 @@ SETTINGS = '''{
     "SessionStart": [
       { "hooks": [ { "type": "command", "command": "\\"$CLAUDE_PROJECT_DIR\\"/awt resume --hook" } ] }
     ]
-  },
-  "permissions": {
-    "ask": [ "Bash(./awt effect apply *)", "Bash(awt effect apply *)" ]
   }
 }
 '''
@@ -167,7 +164,7 @@ Example, scripted send with check:
 ./awt effect plan --target "jira:TKT-1" --body outbox/c.md --run 'jira-cli comment TKT-1 "$(cat "$AWT_BODY")"' --verify 'jira-cli show TKT-1 | grep -q done'
 ```
 
-`apply` is gated by a permission prompt for a person. Do not run it without approval. Each `plan` prints the exact next command: copy it.
+You may apply your own planned effects. `apply` runs a command only when every part of it is an allowed action: built in (local commands writing inside the task root, `git push` and `gh` writes to an owner's repos, read-only network, local and tailscale hosts) or a line in the person's allowance file. Each `plan` prints the exact next command, or why it cannot be applied: copy it. `--target` may be left out when the command names where it goes (`git push`, `gh`, `curl`); the destination is recorded and shown.
 
 ## Refusals
 
@@ -183,7 +180,9 @@ Every refusal prints `error:` and `fix:`. Read the `fix:` first.
 | Already answered / already superseded | Duplicate action. | Use the current id the `fix:` names. |
 | Path escapes the root | `--body` or `supersede` path resolves outside the task dir. | Copy the file into `outbox/` or `docs/` and retry. |
 | `apply`: target mismatch | `--target` differs from the plan. | Re-run with the exact target from `effect show`. Never edit the plan to match. |
-| `apply`: body changed | Body file edited after planning. | Re-plan. Show the person the new body: they approved the old one. |
+| `apply`: body changed | Body file edited after planning. | Re-plan. |
+| `apply`: not an allowed action | `apply` won't run this command. Nothing ran. | Ask the person to add the `allow` line the `fix:` names, or run the command with your own tools (your host checks it), then `effect mark <id> sent`. Never edit the allowance file yourself. |
+| `apply`: the command now goes to X | The remote or host changed since planning. | `mark <id> dropped`, check, plan again. |
 | `apply`: manual effect | No `--run`. A person sends. | Show the body path, wait, then `effect mark <id> sent`. |
 | `apply`: `--after` not sent | A prerequisite is not `sent`. | Resolve that effect first. |
 | `plan`: open `unknown` on target | An earlier send on this target may have happened. | STOP and ask a person. Do not add `--again`. |
@@ -198,7 +197,7 @@ Every refusal prints `error:` and `fix:`. Read the `fix:` first.
 
 | State | You may | You must not |
 |---|---|---|
-| `planned` | Show the person; wait for approval; `mark dropped` if the person cancels | Send it yourself |
+| `planned` | `effect apply` it if it has `--run`; otherwise a person sends it. `mark dropped` if cancelled | Send it outside `effect` |
 | `claimed` | Wait | `mark` anything |
 | `sent` | Proceed; cite `--ref` if known | Plan the same send again |
 | `unknown` | Run `effect show <id>`, report to a person, wait for them | Resend. Plan on that target. Mark it yourself. Run `status done`. |
@@ -215,8 +214,8 @@ Worker, with a brief:
 - Skip `./awt resume`. Read the brief.
 - Write output to `docs/<brief>.out.md`. Never name a file starting with REPORT, SUMMARY, FINDINGS or ANALYSIS: Claude Code refuses those for subagents.
 - Use `note`, `decide`, `ref`, `capture`, `ask`: parallel writes are safe.
-- Do not run `state`, `status`, `effect apply` or `effect mark`. Do not write a handoff.
-- Plan effects only if the brief says so. Never send.
+- Do not run `state`, `status` or `effect mark`. Do not write a handoff.
+- Plan and apply effects only if the brief says so.
 
 Orchestrator:
 - Owns `state` and `status`. Run `./awt state` once after collecting worker output, with `--next` naming the next step.
@@ -224,7 +223,7 @@ Orchestrator:
 
 ## Big tasks: relay
 
-If `./relay` exists and the work splits into parts, do not run them all in one session. Write a plan file (`./relay help` shows the format) with small units, a cheap model for reading, and a `check` command wherever a test can decide. Show the person the plan and `./relay run <plan>`, then stop. Afterwards `./awt resume` shows the result. Workers cannot send anything.
+If `./relay` exists and the work splits into parts, do not run them all in one session. Write a plan file (`./relay help` shows the format) with small units, a cheap model for reading, and a `check` command wherever a test can decide. Show the person the plan and `./relay run <plan>`, then stop. Afterwards `./awt resume` shows the result. Workers send nothing unless their unit says so.
 
 ## Wrong moves
 
@@ -558,7 +557,7 @@ def fold_effect(D, r):
         else:
             ok = n == e["attempt"] and (
                 (s == "claimed" and cur in ("planned", "claimed") and not e["manual"])
-                or (s == "sent" and (cur == "unknown" or cur == "claimed" or (cur == "planned" and (e["manual"] or crashed))))
+                or (s == "sent" and (cur in ("unknown", "claimed") or (cur == "planned" and (e["manual"] or r.get("via") == "hand"))))
                 or (s == "unknown" and cur == "claimed") or (s == "dropped" and cur == "planned"))
         if not ok:
             return False
@@ -939,7 +938,7 @@ def ref_view(r):
 
 JSON_KEYS = dict(
     refs="ts by target title kind why access path branch key", decisions="ts by id choice why tags supersedes superseded_by",
-    questions="ts by id text answer", effects="ts by id target why body run state attempt", notes="ts by id text", state="ts by scope now next")
+    questions="ts by id text answer", effects="ts by id target dest why body run state attempt", notes="ts by id text", state="ts by scope now next")
 
 
 def shaped(name, rows):
@@ -987,7 +986,8 @@ def listing(name, D, all_):
     if name == "questions":
         return ["%s %s" % (q["id"], q["text"]) + (" => " + D["ans"][i]["text"] if i in D["ans"] else "") for i, q in D["q"].items() if all_ or i not in D["ans"]]
     if name == "effects":
-        return ["%s %s %s attempt=%s%s" % (e["id"], e["state"], e["target"], e["attempt"], " body=" + e["body"] if e.get("body") else "")
+        return ["%s %s %s attempt=%s%s%s" % (e["id"], e["state"], e["target"], e["attempt"], " body=" + e["body"] if e.get("body") else "",
+                                             " to=" + e["dest"] if e.get("dest") else "")
                 for e in D["eff"].values() if all_ or e["state"] not in ("sent", "dropped")]
     if name == "notes":
         return ["%s %s" % (n["id"], n["text"]) for n in D["notes"]]
@@ -1496,6 +1496,373 @@ def cmd_status(a):
     out("status " + a.value)
 
 
+# ---------- action policy ----------
+# apply runs commands inside awt, where the host's permission check cannot see them. So each simple command of
+# --run, --snapshot and --verify must be a built-in allowed action or match an owner's `allow` line. See SPEC.md.
+LOCAL_CMDS = {"true", "false", ":", "echo", "printf", "sleep", "exit", "test", "[", "cat", "head", "tail", "wc", "grep",
+              "sort", "uniq", "diff", "cmp", "date", "jq", "mkdir", "touch", "cp", "tee"}
+WRITERS = {"mkdir", "touch", "cp", "tee"}
+GIT_READ = {"status", "log", "diff", "show", "rev-parse", "ls-remote", "fetch"}
+GH_READ = {"pr view", "pr list", "pr checks", "pr diff", "pr status", "issue view", "issue list", "run view", "run list",
+           "run watch", "repo view", "workflow list", "workflow view", "release view", "release list"}
+GH_WRITE = {"pr create", "pr comment", "pr edit", "pr ready", "pr review", "issue create", "issue comment", "issue edit",
+            "issue close", "issue reopen", "workflow run", "run rerun", "run cancel"}
+GH_API_WRITE = ("-X", "--method", "-f", "-F", "--field", "--raw-field", "--input")
+PUSH = dict.fromkeys(["-u", "--set-upstream", "--tags", "--follow-tags", "-q", "--quiet", "-v", "--verbose", "-n",
+                      "--dry-run", "--atomic", "--porcelain", "--no-verify", "--all"], False)
+CURL_SEND = {"-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-F", "--form", "--json", "-T", "--upload-file"}
+CURL = dict(dict.fromkeys(["-s", "-S", "-f", "-L", "-I", "-i", "-k", "-v", "-g", "--silent", "--show-error", "--fail",
+                           "--fail-with-body", "--location", "--head", "--include", "--insecure", "--verbose", "--compressed",
+                           "--globoff"], False),
+            **dict.fromkeys(["-H", "--header", "-A", "--user-agent", "-m", "--max-time", "--connect-timeout", "--retry", "-w",
+                             "--write-out", "-o", "--output", "-u", "--user", "-e", "--referer", "--url", "-X", "--request"]
+                            + sorted(CURL_SEND), True))
+SSH = dict(dict.fromkeys(["-T", "-t", "-q", "-v", "-4", "-6", "-n", "-N", "-C"], False), **dict.fromkeys(["-p", "-i", "-l"], True))
+SCP = dict(dict.fromkeys(["-r", "-p", "-q", "-C", "-4", "-6", "-v", "-B", "-O"], False), **dict.fromkeys(["-P", "-i", "-l"], True))
+LOCALNETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+                                                "100.64.0.0/10", "::1/128", "fc00::/7", "fe80::/10")]
+SEPS, PUNCT = {";", "&&", "||", "|", "|&"}, set("();<>|&")
+REDIRS = {">", ">>", ">|", "&>", "&>>", "<>", "<", "<&", ">&"}
+
+
+def allow_path():
+    return os.environ.get("AWT_ALLOW") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "awt", "allow")
+
+
+def allowances():
+    """The owner's allowance file: `owner LOGIN` and `allow PATTERN` lines, `#` comments. Returns owners, patterns, bad line numbers."""
+    owners, rules, bad = set(), [], []
+    try:
+        with open(allow_path(), encoding="utf-8") as g:
+            text = g.read()
+    except (OSError, UnicodeDecodeError):
+        return owners, rules, bad
+    for n, ln in enumerate(text.splitlines(), 1):
+        k, _, v = ln.strip().partition(" ")
+        v = " ".join(v.split())
+        if not k or k.startswith("#"):
+            continue
+        if k == "owner" and re.fullmatch(r"[A-Za-z0-9-]{1,39}", v):
+            owners.add(v.lower())
+        elif k == "allow" and v:
+            rules.append(v)
+        else:
+            bad.append(n)
+    return owners, rules, bad
+
+
+def local_host(h):
+    h = h.lower().strip("[]")
+    if h == "localhost" or h.endswith((".localhost", ".local", ".ts.net")):
+        return True
+    try:
+        return any(ipaddress.ip_address(h) in n for n in LOCALNETS)
+    except ValueError:
+        return False
+
+
+def within(p, base):
+    if p in ("/dev/null", "/dev/stdout", "/dev/stderr", "-", "$AWT_BODY", "${AWT_BODY}"):
+        return True
+    if "$" in p:
+        return False
+    q = os.path.realpath(os.path.join(base, os.path.expanduser(p)))
+    return q == ROOT or q.startswith(ROOT + os.sep)
+
+
+def getopts(ws, spec, stop=False):
+    """Split words into positionals and (option, value) pairs. `stop`: everything after the first positional is positional.
+    An option not in spec returns (None, option)."""
+    pos, got, i = [], [], 0
+    while i < len(ws):
+        w = ws[i]
+        i += 1
+        if w == "--" or (stop and pos):
+            pos += ws[i - (w != "--"):]
+            break
+        if w.startswith("--"):
+            n, eq, v = w.partition("=")
+            if n not in spec:
+                return None, n
+            if spec[n] and not eq:
+                if i >= len(ws):
+                    return None, n
+                v, i = ws[i], i + 1
+            got.append((n, v))
+        elif w.startswith("-") and len(w) > 1:
+            for j in range(1, len(w)):
+                n = "-" + w[j]
+                if n not in spec:
+                    return None, n
+                if spec[n]:
+                    v = w[j + 1:]
+                    if not v:
+                        if i >= len(ws):
+                            return None, n
+                        v, i = ws[i], i + 1
+                    got.append((n, v))
+                    break
+                got.append((n, ""))
+        else:
+            pos.append(w)
+    return (pos, got), None
+
+
+def url_dest(u, owners):
+    """-> (destination, allowed). Local paths and local or tailscale hosts are allowed; github.com only for an owner's repos."""
+    try:
+        if "://" in u:
+            s = urllib.parse.urlsplit(u)
+            if s.scheme == "file":
+                return "local:" + s.path, True
+            host, path = s.hostname or "", s.path
+        elif re.match(r"^[^/:]+:", u):
+            hp, _, path = u.partition(":")
+            host = hp.rpartition("@")[2]
+        else:
+            return "local:" + u, True
+    except ValueError:
+        return u, False
+    if local_host(host):
+        return host, True
+    m = re.match(r"^/*([^/]+)/([^/?#]+)", path)
+    if host.lower() == "github.com" and m:
+        repo = m.group(2)[:-4] if m.group(2).endswith(".git") else m.group(2)
+        return "github.com/%s/%s" % (m.group(1), repo), m.group(1).lower() in owners
+    return host + path, False
+
+
+def git_urls(d, remote=None):
+    """Push URLs of one remote, or of every remote. [] outside a git repo; None if a remote cannot be read."""
+    if remote and (":" in remote or "/" in remote or remote == "."):
+        return [remote]
+
+    def g(*a):
+        try:
+            r = subprocess.run(["git", "-C", d] + list(a), capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout.split() if r.returncode == 0 else None
+    names = [remote] if remote else g("remote") or []
+    urls = []
+    for n in names:
+        u = g("remote", "get-url", "--push", "--all", n)
+        if u is None:
+            return None
+        urls += u
+    return urls
+
+
+def to_dests(kind, urls, owners, base):
+    dests = []
+    for u in urls:
+        dest, ok = url_dest(u, owners)
+        if not ok:
+            return "%s is not a repo of a listed owner or a local host" % dest
+        dests.append(dest)
+    return kind, dests, base
+
+
+def git_action(ws, base, owners):
+    i, d = 1, base
+    while i + 1 < len(ws) and ws[i] == "-C" and "$" not in ws[i + 1]:
+        d, i = os.path.realpath(os.path.join(d, os.path.expanduser(ws[i + 1]))), i + 2
+    sub = ws[i] if i < len(ws) else ""
+    if sub in GIT_READ:
+        return "read", [], base
+    if sub != "push":
+        return "git %s is not a built-in action" % sub
+    r, bad = getopts(ws[i + 1:], PUSH)
+    if r is None:
+        return "git push %s is not allowed (force, delete and mirror pushes need an allow line)" % bad
+    if any(p.startswith(("+", ":")) or "$" in p for p in r[0]):
+        return "a git push refspec that forces, deletes or uses a variable"
+    urls = git_urls(d, r[0][0] if r[0] else None)
+    return "cannot read the git remote" if urls is None else to_dests("git-push", urls, owners, base)
+
+
+def gh_action(ws, base, owners):
+    if ws[1:2] == ["api"]:
+        return "gh api with a method or fields is a write" if any(w.startswith(GH_API_WRITE) for w in ws[2:]) else ("read", [], base)
+    sub = " ".join(ws[1:3])
+    if sub in GH_READ:
+        return "read", [], base
+    if sub not in GH_WRITE:
+        return "gh %s is not a built-in action" % sub
+    repos, urls = [], []
+    for j, w in enumerate(ws):
+        if w in ("-R", "--repo") and j + 1 < len(ws):
+            repos.append(ws[j + 1])
+        elif w.startswith(("--repo=", "-R")) and w not in ("-R", "--repo"):
+            repos.append(w.split("=", 1)[1] if w.startswith("--repo=") else w[2:])
+        elif w.startswith("https://github.com/"):
+            urls.append(w)
+    urls += ["https://github.com/" + r if r.count("/") == 1 else r if "://" in r else "https://" + r for r in repos]
+    if not repos:  # gh then picks one of the remotes, maybe upstream: every remote must pass
+        more = git_urls(base)
+        if more is None:
+            return "cannot read the git remote"
+        urls += more
+    if not urls:
+        return "no repo to check; add -R OWNER/REPO"
+    return to_dests("gh", urls, owners, base)
+
+
+def curl_action(ws, base):
+    r, bad = getopts(ws[1:], CURL)
+    if r is None:
+        return "curl %s is not a built-in option" % bad
+    urls, send = list(r[0]), False
+    for n, v in r[1]:
+        if n == "--url":
+            urls.append(v)
+        elif n in ("-o", "--output") and not within(v, base):
+            return "writes outside the task root: " + v
+        elif n in ("-X", "--request"):
+            send = send or v.upper() not in ("GET", "HEAD")
+        elif n in CURL_SEND:
+            send = True
+        elif v.startswith("@"):
+            return "curl reads a local file into the request"
+    hosts = []
+    for u in urls:
+        try:
+            h = urllib.parse.urlsplit(u if "://" in u else "http://" + u).hostname
+        except ValueError:
+            h = None
+        if "$" in u or not h:
+            return "cannot tell the host of " + u
+        hosts.append(h.lower())
+    if not hosts:
+        return "curl without a URL"
+    if all(local_host(h) for h in hosts):
+        return "local-net", hosts, base
+    return "sends data to %s, which is not a local host" % ", ".join(hosts) if send else ("read", hosts, base)
+
+
+def ssh_action(ws, base):
+    scp = ws[0] == "scp"
+    r, bad = getopts(ws[1:], SCP if scp else SSH, stop=not scp)
+    if r is None or not r[0]:
+        return "%s %s is not a built-in option" % (ws[0], bad or "without a host")
+    pos = r[0]
+    if scp:
+        remote = [p for p in pos if re.match(r"^[^/:]+:", p)]
+        hosts = [p.partition(":")[0].rpartition("@")[2] for p in remote]
+        if pos[-1] not in remote and not within(pos[-1], base):
+            return "writes outside the task root: " + pos[-1]
+    else:
+        hosts = [pos[0].rpartition("@")[2]]
+    if "$" in "".join(hosts) or not hosts or not all(local_host(h) for h in hosts):
+        return "%s to %s, which is not a local or tailscale host" % (ws[0], ", ".join(hosts) or "no host")
+    return "local-net", hosts, base
+
+
+def action(piece, base, owners):
+    """Classify one simple command. -> (kind, destinations, new cwd) or a reason string."""
+    words, writes, i = [], [], 0
+    while i < len(piece):
+        t, i = piece[i], i + 1
+        if t.startswith("#"):
+            return "a comment"
+        if not set(t) <= PUNCT:
+            words.append(t)
+            continue
+        if t not in REDIRS or i >= len(piece):
+            return "shell syntax %s" % t
+        tgt, i = piece[i], i + 1
+        if t not in ("<", "<&") and not (t == ">&" and (tgt.isdigit() or tgt == "-")):
+            writes.append(tgt)
+    if not words:
+        return "no command"
+    bad = next((w for w in writes if not within(w, base)), None)
+    if bad:
+        return "writes outside the task root: " + bad
+    w0 = words[0]
+    if w0 == "cd" and len(words) == 2 and "$" not in words[1]:
+        return "local", [], os.path.realpath(os.path.join(base, os.path.expanduser(words[1])))
+    if w0 in LOCAL_CMDS:
+        bad = next((w for w in words[1:] if not w.startswith("-") and not within(w, base)), None) if w0 in WRITERS else None
+        return "writes outside the task root: " + bad if bad else ("local", [], base)
+    if w0 == "git":
+        return git_action(words, base, owners)
+    if w0 == "gh" and len(words) > 1:
+        return gh_action(words, base, owners)
+    if w0 == "curl":
+        return curl_action(words, base)
+    if w0 in ("ssh", "scp"):
+        return ssh_action(words, base)
+    return "not a built-in action"
+
+
+def suggest(piece):
+    keep = [piece[0]]
+    for w in piece[1:3]:
+        if not re.fullmatch(r"[a-z][a-z-]*", w):
+            break
+        keep.append(w)
+    return " ".join(keep) + " *"
+
+
+def classify(cmd):
+    """-> (True, kinds, destinations) when every simple command in cmd is allowed, else (False, command text, reason, pattern)."""
+    owners, rules, _ = allowances()
+    if "*" in rules:
+        return True, ["any (allow *)"], []
+    if re.search(r"`|\$\(|[<>]\(|<<", cmd):
+        return False, cmd, "command or process substitution, or a here-doc", None
+    try:
+        lx = shlex.shlex(re.sub(r"(^|\s)\d+(?=[<>])", r"\1", cmd.replace("\n", " ; ")), posix=True, punctuation_chars=True)
+        lx.whitespace_split, lx.commenters = True, ""
+        toks = list(lx)
+    except ValueError as x:
+        return False, cmd, "cannot parse: %s" % x, None
+    base, kinds, dests, cur = ROOT, [], [], []
+    for t in toks + [";"]:
+        if t not in SEPS:
+            cur.append(t)
+            continue
+        piece, cur, text = cur, [], " ".join(cur)
+        if not piece:
+            continue
+        odd = next((t for t in piece if set(t) <= PUNCT and t not in REDIRS), None)
+        if odd:
+            return False, text, "shell syntax %s (subshells and background jobs are not supported)" % odd, None
+        if piece[0] != "cd" and any(fnmatch.fnmatchcase(text, r) or (r.endswith(" *") and text == r[:-2]) for r in rules):
+            kinds.append("allow line")
+            continue
+        r = action(piece, base, owners)
+        if isinstance(r, str):
+            return False, text, r, suggest(piece)
+        kinds.append(r[0])
+        dests += r[1]
+        base = r[2]
+    return True, kinds, dests
+
+
+def vet(e):
+    """Check every command of an effect. -> (None, summary, dest) when allowed, else (reason, fix, None)."""
+    summary, dest = [], None
+    for f in ("run", "snapshot", "verify"):
+        if not e.get(f):
+            continue
+        r = classify(e[f])
+        if not r[0]:
+            why = "--%s is not an allowed action: %s (%s)" % (f, r[1][:160], r[2])
+            ask = ("ask the person to add 'allow %s' to %s" % (r[3], allow_path())) if r[3] else "ask the person to approve it (put it in a script they allow)"
+            return why, ask, None
+        summary += [k for k in r[1] if k not in summary]
+        if f == "run" and r[2]:
+            dest = "; ".join(dict.fromkeys(r[2]))[:CAPS["effect.dest"]]
+    return None, ", ".join(summary), dest
+
+
+def by_hand(e):
+    env = "AWT_BODY=%s AWT_TARGET=%s" % (shlex.quote(P(e["body"]) if e.get("body") else ""), shlex.quote(e["target"]))
+    return "or run it yourself, so your own permission check sees it (from %s, with %s): %s ; then ./awt effect mark %s sent" % (
+        ROOT, env, e["run"], e["id"])
+
+
 # ---------- effects ----------
 def eff_plan(a):
     fcntl.flock(os.open(P(".awt", "events.jsonl"), os.O_RDONLY | os.O_CREAT, 0o644), fcntl.LOCK_EX)  # held to exit: check-then-write must not interleave
@@ -1512,6 +1879,12 @@ def eff_plan(a):
             bsha = sha(g.read())
     if a.cls == "overwrite" and not a.snapshot:
         die("overwrite effects need --snapshot", "add --snapshot 'CMD that prints the current content'")
+    bad, fix, dest = vet(dict(run=a.run, snapshot=a.snapshot, verify=a.verify))
+    summary = fix
+    if not a.target:
+        if not dest:
+            die("need --target", "add --target, for example --target slack:#eng; it can be left out only when the command names where it goes")
+        a.target = dest
     for x in a.after or []:
         get_eff(D, x)
     nonce = os.urandom(8).hex() if a.again else ""
@@ -1528,9 +1901,14 @@ def eff_plan(a):
                     "check with a person, ./awt effect mark %s sent|not-sent, or plan with --again" % e["id"])
     i = new_id("e")
     emit("effect", id=i, step="planned", attempt=1, target=a.target, key=key, body=body, body_sha=bsha, run=a.run,
-         **{"class": a.cls}, snapshot=a.snapshot, verify=a.verify, after=a.after, why=a.why)
-    nxt = "./awt effect apply %s --target %s" % (i, shlex.quote(a.target)) if a.run else \
-        "send %s by hand, then ./awt effect mark %s sent" % (body, i)
+         **{"class": a.cls}, snapshot=a.snapshot, verify=a.verify, after=a.after, why=a.why, dest=dest)
+    e = dict(id=i, target=a.target, body=body, run=a.run)
+    if not a.run:
+        nxt = "send %s by hand, then ./awt effect mark %s sent" % (body, i)
+    elif bad:
+        nxt = "nothing yet: %s. To apply: %s, %s" % (bad, fix, by_hand(e))
+    else:
+        nxt = "./awt effect apply %s --target %s (%s%s)" % (i, shlex.quote(a.target), summary, ", to " + dest if dest else "")
     out(c("%s planned; next: %s" % (i, nxt)))
 
 
@@ -1539,6 +1917,9 @@ def eff_show(a):
     for k, v in e.items():
         if k not in ("hist", "claims", "chost", "manual"):
             out("%s: %s" % (k, v))
+    if e.get("run"):
+        bad, fix, dest = vet(e)
+        out("action: " + ("not allowed: %s; %s" % (bad, fix) if bad else "allowed (%s%s)" % (fix, ", to " + dest if dest else "")))
     out("history:")
     for r in e["hist"]:
         out("  %s %s attempt=%s %s" % (r["ts"], r["step"], r.get("attempt", 1), r.get("reason") or r.get("ref") or r.get("why") or ""))
@@ -1585,6 +1966,12 @@ def eff_apply(a):
             ok = False
         if not ok:
             die("body changed since planning", "plan again: ./awt effect plan --target %s --body %s ..." % (shlex.quote(e["target"]), e["body"]))
+    bad, fix, dest = vet(e)
+    if bad:
+        die("%s: %s; nothing was run" % (a.id, bad), "%s, then apply again; %s" % (fix, by_hand(e)))
+    if e.get("dest") and dest and dest != e["dest"]:
+        die("%s: the command now goes to %s, but was planned for %s" % (a.id, dest, e["dest"]),
+            "check the remote or command, then mark it dropped and plan again: ./awt effect mark %s dropped" % a.id)
     env = dict(os.environ, AWT_BODY=bpath, AWT_TARGET=e["target"])
     for d in ("blobs", "runs", "claims"):
         os.makedirs(P(".awt", d), exist_ok=True)
@@ -1629,7 +2016,8 @@ def eff_mark(a):
     st, n = e["state"], e["attempt"]
     if st == "claimed":
         die("%s is being sent by a live process" % a.id, "wait for it to finish")
-    legal = {"planned": ["sent"] if e["manual"] else [], "unknown": ["sent", "not-sent"], "conflict": ["sent", "not-sent"]}
+    hand = e["manual"] or (st == "planned" and a.to == "sent" and vet(e)[0])  # an action awt may not run is sent by hand
+    legal = {"planned": ["sent"] if hand else [], "unknown": ["sent", "not-sent"], "conflict": ["sent", "not-sent"]}
     if a.to == "dropped" and st == "planned":
         pass
     elif a.to not in legal.get(st, []):
@@ -1637,7 +2025,7 @@ def eff_mark(a):
     if a.to == "not-sent":
         emit("effect", id=a.id, step="planned", attempt=n + 1, why=a.why)
     else:
-        emit("effect", id=a.id, step=a.to, attempt=n, ref=a.ref, why=a.why, via="mark")
+        emit("effect", id=a.id, step=a.to, attempt=n, ref=a.ref, why=a.why, via="hand" if a.to == "sent" and e["step"] == "planned" and not e["manual"] else "mark")
     out("%s %s" % (a.id, a.to))
 
 
@@ -1768,16 +2156,20 @@ def cmd_doctor(a):
     line("warn" if D["bad"] else "ok", "%d quarantined rows%s" % (D["bad"], " (.awt/events.jsonl lines: %s)" % ", ".join(map(str, D["bad_lines"][:20])) if D["bad_lines"] else ""))
     odd = any(m in ROOT for m in ("iCloud", "Dropbox", "OneDrive", "Google Drive")) or netmount(ROOT)
     line("warn" if odd else "ok", "path is a sync folder or network mount" if odd else "path is local")
+    owners, rules, bad = allowances()
+    line("warn" if bad else "ok", "%s: lines %s are not 'owner LOGIN' or 'allow PATTERN' and are ignored" % (allow_path(), ", ".join(map(str, bad))) if bad else
+         "allowance file %s: %s" % (allow_path(), "%d owners, %d allow lines%s" % (len(owners), len(rules), "; allow * lets apply run anything" if "*" in rules else "")
+                                     if os.path.exists(allow_path()) else "absent, so apply runs built-in actions only"))
     cm = find_claude_md(ROOT)
     line("warn" if cm else "ok", "CLAUDE.md at %s may hide AGENTS.md (add @AGENTS.md)" % cm if cm else "no CLAUDE.md in the way")
     if not intree:
         try:
             with open(P(".claude", "settings.json"), encoding="utf-8") as g:
                 st = g.read()
-            good = "awt resume --hook" in st and "awt effect apply" in st
+            good = "awt resume --hook" in st
         except OSError:
             good = False
-        line("ok" if good else "warn", "settings has the awt hook and ask rule" if good else ".claude/settings.json lacks the awt hook or ask rule")
+        line("ok" if good else "warn", "settings has the awt hook" if good else ".claude/settings.json lacks the awt hook")
         x = os.access(P("awt"), os.X_OK)
         line("ok" if x else "warn", "awt is executable" if x else "awt is not executable here (chmod +x awt)")
     if intree or children(ROOT):
@@ -1872,7 +2264,7 @@ def build():
     V(sp, "save", [("message", T)])
     V(sp, "help")
     es = V(sp, "effect").add_subparsers(dest="eop")
-    V(es, "plan", opt=[(("--target",), dict(required=True)), (("--body",), T), (("--run",), T), (("--class",), dict(dest="cls", choices=["additive", "overwrite"], default="additive")),
+    V(es, "plan", opt=[(("--target",), T), (("--body",), T), (("--run",), T), (("--class",), dict(dest="cls", choices=["additive", "overwrite"], default="additive")),
                        (("--snapshot",), T), (("--verify",), T), (("--after",), dict(action="append")), (("--again",), F), (("--why",), T)])
     V(es, "show", [("id", T)])
     V(es, "apply", [("id", T)], [(("--target",), dict(required=True)), (("--timeout",), dict(type=int, default=K["timeout"]))])

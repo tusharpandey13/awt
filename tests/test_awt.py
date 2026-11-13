@@ -25,6 +25,7 @@ class Base(unittest.TestCase):
         self.env = dict(os.environ, HOME=self.tmp, **GITENV)
         self.env.pop("AWT_DIR", None)
         self.env.pop("AWT_BY", None)
+        self.env["AWT_ALLOW"] = os.path.join(self.tmp, "allow")  # absent: built-in actions only
 
     def awt(self, *args, root=None, **kw):
         cmd = [sys.executable, "-I", AWT] + (["--dir", root or self.root] if root != "" else []) + list(args)
@@ -546,7 +547,7 @@ class TestEffects(Base):
         man = self.plan("--body", "outbox/m.md", target="man")
         run = self.plan("--run", "true", target="run")
         self.raw_append(dict(type="effect", id=man, step="claimed", attempt=1, pid=1))  # manual cannot be claimed
-        self.raw_append(dict(type="effect", id=run, step="sent", attempt=1))  # planned -> sent needs manual
+        self.raw_append(dict(type="effect", id=run, step="sent", attempt=1))  # planned -> sent needs manual or via=hand
         self.raw_append(dict(type="effect", id=run, step="unknown", attempt=1))  # planned -> unknown
         self.raw_append(dict(type="effect", id=run, step="planned", attempt=2))  # planned -> planned
         self.assertEqual((self.state_of(man), self.state_of(run)), ("planned", "planned"))
