@@ -221,7 +221,7 @@ Lookup only. Search for the refusal text or the verb. Commands run from the task
 | Starting, not a subagent | `./awt resume` |
 | Need to know if it is already recorded | `./awt find "term"` |
 | Related decisions, answers and notes from every workspace | `./awt find --like "a sentence"` (`decide` and `ask` list them too) |
-| A person asks you to "xref" (or crossref, recall, related) in a message about awt | `./awt find --like "<their request as a sentence>"` before any other lookup: the words ask for this search, they do not name a file, host or project |
+| A person's message says xref, crossref, recall or related next to "awt", whatever the message is about | `./awt find --like "<the request as a sentence>"` before any other lookup: the words ask for this search, they do not name a file, host or project |
 | List one kind of thing | `./awt list refs` (also context docs outbox misc decisions questions effects notes state) |
 | See old/superseded/answered/terminal items | `./awt list decisions --all` |
 | Small fact for later, not a decision | `./awt note "text"` |
@@ -330,7 +330,7 @@ If `./relay` exists and the work splits into parts, do not run them all in one s
 - Writing a second handoff such as `docs/HANDOFF.md`. `state` is the handoff.
 - Putting long text in `--now`, `--why`, `note`. Write `docs/`, reference the path.
 - Using `--again` or a fresh `plan` to get around an `unknown` effect.
-- Researching or asking before searching: run `./awt find --like "topic"` first (exact words: `./awt find "term"`); the answer may already be recorded.
+- Researching or asking before searching: run `./awt find --like "a sentence"` first (exact words: `./awt find "term"`); the answer may already be recorded.
 - Searching with one word, or with the word "xref" itself: `--like` ranks by shared words, so describe the task as a sentence.'''
 
 USAGE_HEAD = "awt VERB ...   (global: --dir PATH, --by NAME, --model ID)"
@@ -1165,7 +1165,7 @@ def brief(scope=None, git_section=True):
         "%d %s" % (len(section_files(s, False)), s) for s in ("context", "docs", "outbox", "misc"))
     if D["bad"]:
         inv += "; %d quarantined rows" % D["bad"]
-    o.append(fit("## More", [cut(inv, 140)] + ([] if FRAMED else [c('./awt find --like "topic" | ./awt list')]) + [RULES] + (["WARNING: .awt/events.jsonl is unreadable (%s); showing nothing from it" % one(D["unread"])] if D["unread"] else []), "inventory", "state"))
+    o.append(fit("## More", [cut(inv, 140)] + ([] if FRAMED else [c('./awt find --like "a sentence" | ./awt list')]) + [RULES] + (["WARNING: .awt/events.jsonl is unreadable (%s); showing nothing from it" % one(D["unread"])] if D["unread"] else []), "inventory", "state"))
     if not sts and not FRAMED:
         o.append(c('No handoff yet. Before stopping: ./awt state --now "..." --next "..."\n'))
     return "".join(o)
@@ -2132,9 +2132,8 @@ def find_like(a):
     lines, _ = recall(a.like, limit, nodes)
     for l in lines or ["no related records"]:
         out(l)
-    n = len(words(a.like))
-    if n <= 2 and len(lines) < 3:  # one or two words rarely find the record (#44); stdout stays the result
-        print('hint: one or two words find little; search with the task as a sentence: awt find --like "what you are doing, in words"', file=sys.stderr)
+    if len(words(a.like)) <= 2 and len(lines) < min(3, limit):  # a word or two rarely finds the record (#44); stdout stays the result
+        print('hint: short queries find little; search with the task as a sentence: awt find --like "%s"' % LIKE_HOLE, file=sys.stderr)
     if over:
         out("+ " + LIMIT)
 
@@ -5998,15 +5997,32 @@ def build():
 
 # An unknown first word is an intent, not a verb: name the right command and exit 2 (SPEC, Unknown verb). Nothing is run or written.
 FIND_LIKE = 'awt find --like "%s"   (awt find TERM for exact text)'
+LIKE_HOLE = "<the task as a sentence>"
 VERB_INTENT = {**dict.fromkeys("crossref xref related similar recall context lookup search grep".split(), FIND_LIKE),
                **dict.fromkeys("handoff brief load show".split(), "awt resume"),
                **dict.fromkeys("checkpoint handoff-save".split(), 'awt state --now "WHERE THINGS STAND" --next "WHAT COMES NEXT"')}
 
 
+def topic_of(args):
+    """The words of an unknown verb's arguments: flags are not a topic (#44), `--x=V` keeps V, the value after `--limit` is dropped."""
+    ws, skip = [], False
+    for x in args:
+        if skip:
+            skip = False
+        elif x.startswith("-"):
+            name, eq, v = x.partition("=")
+            if eq:
+                ws.append(v)
+            skip = not eq and name == "--limit"
+        else:
+            ws.append(x)
+    return " ".join(w for w in ws if w)
+
+
 def unknown_verb(word, args):
     fix = VERB_INTENT.get(word, "awt help")
-    if "%s" in fix:  # flags such as --help are not a topic (#44)
-        fix = fix % (" ".join(x for x in args if not x.startswith("-")) or "<describe the task in words>").replace('"', "'")
+    if "%s" in fix:
+        fix = fix % (topic_of(args) or LIKE_HOLE).replace('"', "'")
     print("error: awt: no verb '%s'" % word, file=sys.stderr)
     print("fix: " + c(fix), file=sys.stderr)
     sys.exit(2)

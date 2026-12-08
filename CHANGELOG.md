@@ -3,10 +3,10 @@
 ## Unreleased
 
 ### Changed
-- Unknown verb (#44): arguments starting with `-` are no longer taken as the topic, so `awt xref --help` suggests `awt find --like "<describe the task in words>"` instead of `--like "--help"`. The empty-topic placeholder `TOPIC` is now the same text.
-- `find --like` with at most 2 words and fewer than 3 hits prints a `hint:` line on stderr asking for the task as a sentence. Stdout is unchanged.
-- `awt help agents` has a row for a person's "awt xref X" (also crossref, recall, related): run `find --like` with the request as a sentence before any other lookup, since the words ask for that search and do not name a file, host or project. Wrong moves gains one-word searches.
-- Paseo plugin: the system-prompt block says that "awt xref" in a request means the `awt_find` search (358 of 360 characters), and the `awt_find` tool description asks for the task as a sentence.
+- Unknown verb (#44): flags are not a topic, so `awt xref --help` suggests `awt find --like "<the task as a sentence>"` instead of `--like "--help"`. `--x=V` keeps `V` and the value after `--limit` is dropped. The empty-topic placeholder `TOPIC` is now `<the task as a sentence>`.
+- `find --like` with at most 2 words and fewer hits than the smaller of 3 and `--limit` prints a `hint:` line on stderr asking for the task as a sentence. Stdout is unchanged.
+- The brief footer and `awt help agents` show `find --like "a sentence"` instead of `"topic"`, which read as one word. `help agents` has a row for a person's message that says xref, crossref, recall or related next to "awt": run `find --like` with the request as a sentence before any other lookup. Searching with one word is a wrong move.
+- Paseo plugin: the system-prompt block says to use `awt_find` first when asked to "awt xref" (347 of 360 characters), and the `awt_find` tool description asks for the task as a sentence.
 
 ## 0.5.0 (22-Nov-2026)
 

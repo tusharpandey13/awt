@@ -75,7 +75,7 @@ def nomodel(text):
     """`list --json` rows gained `model` (SPEC, Model tracking); v0.2.0 output equals ours without it, since the old rows read as unknown:legacy."""
     for pre in ("./", ""):
         for q in ('"', '\\"'):  # plain and JSON-escaped
-            text = text.replace(pre + "awt find --like " + q + "topic" + q + " | " + pre + "awt list", pre + "awt list | " + pre + "awt find <term>")  # the brief footer changed after v0.3.1
+            text = text.replace(pre + "awt find --like " + q + "a sentence" + q + " | " + pre + "awt list", pre + "awt list | " + pre + "awt find <term>")  # the brief footer changed after v0.3.1
     text = re.sub(r"^Rules: .*\n", "", text, flags=re.M)  # the brief gained a fixed rules line
     text = re.sub(r'Rules: [^"\\\n]*\\n', "", text)  # the same line inside a JSON string
     return re.sub(r', "run": null', "", re.sub(r', "model": "unknown:legacy"', "", text))  # list rows gained `run` (child nodes)

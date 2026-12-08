@@ -206,11 +206,12 @@ Spec: `docs/spec-active-recall.md`; normative text in `SPEC.md` (Reading across 
 - T-R1b Superseded decisions and `auto` states never match.
 - T-R1c Hits from a sibling workspace carry the right node prefix from an agent node and from a cwd outside the tree.
 - T-R1d `rule` decisions get the x1.5 boost.
-- T-R1e No hits: `no related records`, exit 0. T-R1f A TEXT of at most 2 words with fewer than 3 hits adds the `hint:` line on stderr only; 3 or more words, or 3 or more hits, add nothing.
+- T-R1e No hits: `no related records`, exit 0.
 - T-R1f `--like` with a TERM, or `--limit` without `--like`: exit 2.
 - T-R1g (chaos `tree-recall-2000`) A 2,000-node tree: `find --like` in 2 s or less and the 5-line cap holds; `decide` under 4.5 s.
 - T-R1h `--limit` 1 to 40 (others exit 2); each line is cut to 200 characters.
 - T-R1i `--up`/`--down` narrow the scope; answers, refs and ids match; paths and ids are words.
+- T-R1k A TEXT of at most 2 words with fewer hits than the smaller of 3 and `--limit` adds the `hint:` line on stderr only; 3 or more words, or that many hits, add nothing.
 - T-R1j Trailing `.`, `/`, `-`, `_` are not part of a word.
 - T-R2a `decide` prints at most 3 related lines by default and never the new row.
 - T-R2b `--related 0` and `AWT_RELATED=0` print only the id line.
@@ -220,7 +221,7 @@ Spec: `docs/spec-active-recall.md`; normative text in `SPEC.md` (Reading across 
 - T-R2f A simulated exceeded budget (`AWT_RELATED_MS`): the write stands, the stop line prints.
 - T-R2g The 200-character cut of a `related:` line includes its prefix.
 - T-R3a `awt help agents` has the `find --like` line; the task `AGENTS.md` template no longer does (it shrank to about 250 chars; `decide` and `ask` print related records anyway).
-- T-R3b The plugin block is at most 360 characters and names `BRIEF.md`, `awt_resume` and `awt_find`. T-R3c The brief footer is `./awt find --like "topic" | ./awt list`; `help agents` states search-first once.
+- T-R3b The plugin block is at most 360 characters and names `BRIEF.md`, `awt_resume` and `awt_find`. T-R3c The brief footer is `./awt find --like "a sentence" | ./awt list`; `help agents` states search-first once.
 - T-R4a `list --since` returns exactly the rows at or after the timestamp with the fixed keys, `node` (null for the own node) with `--down`; usage errors exit 2.
 - T-R5a The `init` `SessionStart` hook has no matcher, so it covers `compact`.
 

@@ -86,9 +86,9 @@ class Like(RecallBase):
         self.ok("note", "tokenizer handles unicode", root=pk)
         r = self.ok("find", "--like", "zebra quagga", root=agent)
         self.assertEqual(r.stdout, "no related records\n")
-        self.assertIn("hint: one or two words find little", r.stderr)  # T-R1f
+        self.assertIn("hint: short queries find little", r.stderr)  # T-R1k
 
-    def test_short_query_hint(self):  # T-R1f
+    def test_short_query_hint(self):  # T-R1k
         root, pk, retry, agent, main = self.world()
         self.assertNotIn("hint:", self.ok("find", "--like", "zebra quagga okapi", root=agent).stderr)
         for t in ("tokenizer alpha", "tokenizer beta", "tokenizer gamma"):
@@ -96,6 +96,8 @@ class Like(RecallBase):
         r = self.ok("find", "--like", "tokenizer", root=agent)
         self.assertGreaterEqual(len(r.stdout.splitlines()), 3)
         self.assertNotIn("hint:", r.stderr)
+        self.assertNotIn("hint:", self.ok("find", "--like", "tokenizer", "--limit", "2", root=agent).stderr)
+        self.assertIn("hint:", self.ok("find", "--like", "what is this", root=agent).stderr)  # all stopwords
 
     def test_like_with_term_is_a_usage_error(self):  # T-R1f
         root, pk, retry, agent, main = self.world()
@@ -296,7 +298,7 @@ class Pointers(RecallBase):
     def test_brief_footer_points_at_like_search(self):
         self.init()
         out = self.ok("resume").stdout
-        self.assertIn('./awt find --like "topic" | ./awt list', out)
+        self.assertIn('./awt find --like "a sentence" | ./awt list', out)
         self.assertNotIn("find <term>", out)
 
     def test_agent_rules_state_search_first_once(self):

@@ -146,7 +146,7 @@ class PreTreeBrief(Base):
             f.write("BRIEF.md\n.awt/*.tmp\n")
         os.utime(gi, ns=(st.st_atime_ns, st.st_mtime_ns))
         for args in (("resume",), ("resume", "--hook"), ("resume", "--scope", "main")):
-            new = re.sub(r"^Rules: .*\n", "", run(AWT, *args), flags=re.M).replace('./awt find --like "topic" | ./awt list', "./awt list | ./awt find <term>")  # the footer changed after the pre-tree release
+            new = re.sub(r"^Rules: .*\n", "", run(AWT, *args), flags=re.M).replace('./awt find --like "a sentence" | ./awt list', "./awt list | ./awt find <term>")  # the footer changed after the pre-tree release
             self.assertEqual(new, run(old, *args), args)
 
 
