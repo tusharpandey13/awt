@@ -221,7 +221,7 @@ Lookup only. Search for the refusal text or the verb. Commands run from the task
 | Starting, not a subagent | `./awt resume` |
 | Need to know if it is already recorded | `./awt find "term"` |
 | Related decisions, answers and notes from every workspace | `./awt find --like "a sentence"` (`decide` and `ask` list them too) |
-| A person writes "awt xref X" (or crossref, recall, related) | `./awt find --like "<their request as a sentence>"` before any other lookup: the words ask for this search, they do not name a file, host or project |
+| A person asks you to "xref" (or crossref, recall, related) in a message about awt | `./awt find --like "<their request as a sentence>"` before any other lookup: the words ask for this search, they do not name a file, host or project |
 | List one kind of thing | `./awt list refs` (also context docs outbox misc decisions questions effects notes state) |
 | See old/superseded/answered/terminal items | `./awt list decisions --all` |
 | Small fact for later, not a decision | `./awt note "text"` |
