@@ -411,7 +411,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   const awtFind = defineAgentTool({
     name: "awt_find",
     title: "awt find",
-    description: "Search every awt workspace for earlier decisions, answers, notes and states about a topic. Use it before researching past work by hand or asking the person something that may already be answered.",
+    description: "Search every awt workspace for earlier decisions, answers, notes and states about the work. Pass the task as a sentence, not one word. Use it before researching past work by hand or asking the person something that may already be answered.",
     input: z.object({ query: z.string().min(1), limit: z.number().int().positive().optional() }),
     async execute(input, context) {
       const fail = (m: string) => ({ text: `awt find failed: ${m.trim().split("\n")[0] || "no output"}`.slice(0, 300), isError: true });

@@ -86,6 +86,16 @@ class Like(RecallBase):
         self.ok("note", "tokenizer handles unicode", root=pk)
         r = self.ok("find", "--like", "zebra quagga", root=agent)
         self.assertEqual(r.stdout, "no related records\n")
+        self.assertIn("hint: one or two words find little", r.stderr)  # T-R1f
+
+    def test_short_query_hint(self):  # T-R1f
+        root, pk, retry, agent, main = self.world()
+        self.assertNotIn("hint:", self.ok("find", "--like", "zebra quagga okapi", root=agent).stderr)
+        for t in ("tokenizer alpha", "tokenizer beta", "tokenizer gamma"):
+            self.ok("note", t, root=pk)
+        r = self.ok("find", "--like", "tokenizer", root=agent)
+        self.assertGreaterEqual(len(r.stdout.splitlines()), 3)
+        self.assertNotIn("hint:", r.stderr)
 
     def test_like_with_term_is_a_usage_error(self):  # T-R1f
         root, pk, retry, agent, main = self.world()

@@ -20,7 +20,13 @@ class UnknownVerb(Base):
             self.assertEqual(len(lines), 2)
 
     def test_no_args_uses_topic_placeholder(self):
-        self.assertIn('--like "TOPIC"', self.bad("crossref", code=2).stderr)
+        self.assertIn('--like "<describe the task in words>"', self.bad("crossref", code=2).stderr)
+
+    def test_flags_are_not_a_topic(self):  # #44: `awt xref --help` suggested --like "--help"
+        err = self.bad("xref", "--help", code=2).stderr
+        self.assertIn('--like "<describe the task in words>"', err)
+        self.assertNotIn("--help", err.splitlines()[1])
+        self.assertIn('--like "send file to box"', self.bad("xref", "-v", "send", "file", "--json", "to", "box", code=2).stderr)
 
     def test_other_intents(self):
         for w in "handoff brief load show".split():

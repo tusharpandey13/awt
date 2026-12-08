@@ -221,6 +221,7 @@ Lookup only. Search for the refusal text or the verb. Commands run from the task
 | Starting, not a subagent | `./awt resume` |
 | Need to know if it is already recorded | `./awt find "term"` |
 | Related decisions, answers and notes from every workspace | `./awt find --like "a sentence"` (`decide` and `ask` list them too) |
+| A person asks you to "xref" (or crossref, recall, related) in a message about awt | `./awt find --like "<their request as a sentence>"` before any other lookup: the words ask for this search, they do not name a file, host or project |
 | List one kind of thing | `./awt list refs` (also context docs outbox misc decisions questions effects notes state) |
 | See old/superseded/answered/terminal items | `./awt list decisions --all` |
 | Small fact for later, not a decision | `./awt note "text"` |
@@ -329,7 +330,8 @@ If `./relay` exists and the work splits into parts, do not run them all in one s
 - Writing a second handoff such as `docs/HANDOFF.md`. `state` is the handoff.
 - Putting long text in `--now`, `--why`, `note`. Write `docs/`, reference the path.
 - Using `--again` or a fresh `plan` to get around an `unknown` effect.
-- Researching or asking before searching: run `./awt find --like "topic"` first (exact words: `./awt find "term"`); the answer may already be recorded.'''
+- Researching or asking before searching: run `./awt find --like "topic"` first (exact words: `./awt find "term"`); the answer may already be recorded.
+- Searching with one word, or with the word "xref" itself: `--like` ranks by shared words, so describe the task as a sentence.'''
 
 USAGE_HEAD = "awt VERB ...   (global: --dir PATH, --by NAME, --model ID)"
 # One source for `awt --help`, `awt VERB --help`, awt.1 and docs/reference/ (tools/gen_docs.py writes the last two).
@@ -2130,6 +2132,9 @@ def find_like(a):
     lines, _ = recall(a.like, limit, nodes)
     for l in lines or ["no related records"]:
         out(l)
+    n = len(words(a.like))
+    if n <= 2 and len(lines) < 3:  # one or two words rarely find the record (#44); stdout stays the result
+        print('hint: one or two words find little; search with the task as a sentence: awt find --like "what you are doing, in words"', file=sys.stderr)
     if over:
         out("+ " + LIMIT)
 
@@ -6000,8 +6005,8 @@ VERB_INTENT = {**dict.fromkeys("crossref xref related similar recall context loo
 
 def unknown_verb(word, args):
     fix = VERB_INTENT.get(word, "awt help")
-    if "%s" in fix:
-        fix = fix % (" ".join(args) or "TOPIC").replace('"', "'")
+    if "%s" in fix:  # flags such as --help are not a topic (#44)
+        fix = fix % (" ".join(x for x in args if not x.startswith("-")) or "<describe the task in words>").replace('"', "'")
     print("error: awt: no verb '%s'" % word, file=sys.stderr)
     print("fix: " + c(fix), file=sys.stderr)
     sys.exit(2)
