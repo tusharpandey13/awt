@@ -8,6 +8,11 @@ ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e.x", GIT_COMMIT
            GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
 
 
+def put(path, text):
+    with open(path, "w") as g:
+        g.write(text)
+
+
 def tree_hash(root):
     h = hashlib.sha256()
     for dp, dns, fns in os.walk(root):
@@ -123,7 +128,8 @@ class T(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.new, "legacy", "AGENTS.md")))
         self.assertTrue(os.path.isfile(os.path.join(self.new, "docs", "TASK.md")))
         self.assertTrue(os.path.isfile(os.path.join(self.new, "context", "café notes ü.md")))
-        self.assertEqual(open(os.path.join(self.new, "docs", "blob.bin"), "rb").read(), bytes(range(256)) * 4)
+        with open(os.path.join(self.new, "docs", "blob.bin"), "rb") as g:
+            self.assertEqual(g.read(), bytes(range(256)) * 4)
         self.assertTrue(os.path.isfile(os.path.join(self.new, "misc", "old-scratch", "scratch-notes.txt")))
         self.assertFalse(os.path.exists(os.path.join(self.new, "misc", "old-scratch", "node_modules")))
         self.assertFalse([x for x in os.listdir(self.tmp) if "migrating" in x])
@@ -138,8 +144,9 @@ class T(unittest.TestCase):
         with open(os.path.join(self.old, "decisions.md"), "a") as g:
             g.write("\n## D7: Restore cache\n2030-01-07 · supersedes: D6\nChoice: restore\nWhy: because\n")
         p = os.path.join(self.old, "task.yml")
-        s = open(p).read().replace("status: active", "status: archived")
-        open(p, "w").write(s)
+        with open(p) as g:
+            s = g.read().replace("status: active", "status: archived")
+        put(p, s)
         self.mig(self.old, self.new)
         ds = self.rows("decision")
         self.assertEqual([d.get("supersedes") is not None for d in ds].count(True), 1)
@@ -148,7 +155,7 @@ class T(unittest.TestCase):
     def test_refuses_nonempty_and_dry_run(self):
         self.fixture()
         os.makedirs(self.new)
-        open(os.path.join(self.new, "x"), "w").close()
+        put(os.path.join(self.new, "x"), "")
         self.mig(self.old, self.new, code=1)
         os.remove(os.path.join(self.new, "x"))
         h = tree_hash(self.old)
@@ -191,7 +198,7 @@ class T(unittest.TestCase):
         self.fixture()
         sub = os.path.join(self.old, "vendor repo")
         os.makedirs(sub)
-        open(os.path.join(sub, "code.py"), "w").write("print(1)\n")
+        put(os.path.join(sub, "code.py"), "print(1)\n")
         subprocess.run(["git", "init", "-q", sub], env=ENV, check=True)
         h = tree_hash(self.old)
         self.mig(self.old, self.new)
@@ -206,8 +213,8 @@ class T(unittest.TestCase):
         os.makedirs(os.path.join(self.old, "tasks"))
         self.fixture(os.path.join(self.old, "tasks", "alpha"))
         os.makedirs(os.path.join(self.old, "tasks", "beta"))
-        open(os.path.join(self.old, "tasks", "beta", "TASK.md"), "w").write("Just beta.\n")
-        open(os.path.join(self.old, "notes.txt"), "w").write("tracker level\n")
+        put(os.path.join(self.old, "tasks", "beta", "TASK.md"), "Just beta.\n")
+        put(os.path.join(self.old, "notes.txt"), "tracker level\n")
         h = tree_hash(self.old)
         self.mig(self.old, self.new)
         self.assertEqual(h, tree_hash(self.old))

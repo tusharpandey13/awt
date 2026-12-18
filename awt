@@ -6010,6 +6010,8 @@ def unknown_verb(word, args):
 def main(argv):
     global ROOT, BY, MODEL, BY_SET
     BY = os.environ.get("AWT_BY") or "agent"
+    # Arguments are UTF-8 whatever the locale says: under LC_ALL=C or a Latin-1 locale Python decodes argv with the wrong codec.
+    argv = [os.fsencode(x).decode("utf-8", "surrogateescape") for x in argv]
     flag = None
     for f in (sys.stdout, sys.stderr):
         f.reconfigure(encoding="utf-8", errors="backslashreplace")
