@@ -247,7 +247,7 @@ class E2E(unittest.TestCase):
             for rel in (T1, T1 + "/agents/run-1", "projects/ledgerline/workspaces/main/tasks/work"):
                 for args in (["resume"], ["list", "notes", "--all", "--json"], ["list", "decisions", "--all", "--json"], ["list", "effects", "--all", "--json"], ["doctor"]):
                     r = subprocess.run([sys.executable, "-I", awt, "--dir", h2.node("A", rel)] + args, capture_output=True, text=True, env=h2.env("A"))
-                    res.append(AGE.sub("AGE", re.sub(r"/awt-hs-\w+", "", r.stdout)))
+                    res.append(AGE.sub("AGE", re.sub(r"/awt-hs-\w+", "", r.stdout)).replace("\"a sentence\"", "\"topic\""))  # help wording moved on
             return res
         before = h2.all_lines("A")
         a, b = outs(old), outs(H.AWT)

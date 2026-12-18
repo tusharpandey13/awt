@@ -225,7 +225,7 @@ class TestOrder(One):
             res = []
             for args in (["resume"], ["list", "notes", "--all", "--json"], ["list", "decisions", "--all", "--json"], ["list", "effects", "--all", "--json"], ["list", "state", "--all", "--json"], ["list", "--all"], ["resume", "--json"]):
                 r = subprocess.run([sys.executable, "-I", awt, "--dir", self.root] + args, capture_output=True, text=True, env=self.env)
-                res.append(AGE.sub("AGE", r.stdout))
+                res.append(AGE.sub("AGE", r.stdout).replace("\"a sentence\"", "\"topic\""))  # help wording moved on
             outs[name] = res
         self.assertEqual(outs["old"], outs["new"])
         self.assertEqual(digest[self.ledger()], open(self.ledger(), "rb").read())  # reading changed no byte
