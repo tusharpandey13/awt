@@ -239,7 +239,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   const models = modelTracker();
   const asked = new Map<string, DetectEvent>(); // permission requests awt recorded, until they are answered
   const tree = new Tree(cfg, log);
-  if (cfg.receiptBad) log(`awt plugin: AWT_RECEIPT=${env.AWT_RECEIPT} is not 0, off, changes or on; showing receipts`);
+  if (cfg.receiptBad) log(`awt plugin: AWT_RECEIPT=${env.AWT_RECEIPT} is not 0, off, changes, all or on; showing receipts`);
   const turnStart = new Map<string, number>();
   const pipe = new Pipe(cfg, log);
   const answeredByPlugin = new Set<string>();
@@ -554,7 +554,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       if (cfg.receipt === "off" || started === undefined || !(await tracked(agent.id))) return;
       const node = await tree.find(`paseo:agent/${agent.id}`);
       const data = node ? await readReceipt(cfg, node, new Date(started), agent.id) : null;
-      if (!data || (cfg.receipt === "changes" && !data.recalled?.length && (data.empty || (data.auto && data.counts.state === 1 && Object.keys(data.counts).length === 1)))) return;
+      if (!data || (!data.recalled?.length && (data.empty || (cfg.receipt !== "all" && data.auto && data.counts.state === 1 && Object.keys(data.counts).length === 1)))) return; // a turn that stored nothing shows no row, whatever AWT_RECEIPT says; one whose only row is the stand-in handoff shows none unless AWT_RECEIPT=all
       await ctx.paseo.agents.ref(agent.id).timeline.append({ type: "plugin", id: `${RECEIPT_KIND}.${turnId ?? started}`, kind: RECEIPT_KIND, version: RECEIPT_VERSION, data });
     }));
   }));

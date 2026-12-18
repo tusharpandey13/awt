@@ -214,19 +214,14 @@ test("E-R10 a turn that records a decision gets one receipt with the right count
   assert.equal((await receipts(rec1)).length, 3, "one receipt per turn");
 });
 
-test("E-R11 a turn that stores nothing gets an empty receipt", { skip: !ON }, async () => {
+test("E-R11 a turn that stores nothing, or only the stand-in handoff, gets no receipt", { skip: !ON }, async () => {
   const id = run("quiet", "ping");
-  const r = await waitReceipts(id, 1);
-  assert.equal(r[0].data.auto, true);
-  assert.equal(count(r[0], "state"), 1);
-  assert.equal(r[0].data.empty, false);
+  await sleep(15_000);
+  assert.equal((await receipts(id)).length, 0);
+  assert.equal(rows(id, "state").length, 1); // the stand-in handoff is still stored
   paseo("send", id, "ping");
-  const r2 = await waitReceipts(id, 2);
-  assert.equal(r2[1].data.empty, true);
-  assert.deepEqual(r2[1].data.counts, {});
-  assert.deepEqual(r2[1].data.ids, []);
-  assert.equal(r2[1].data.auto, false);
-  assert.equal(rows(id, "state").length, 1);
+  await sleep(15_000);
+  assert.equal((await receipts(id)).length, 0);
 });
 
 test("E-R12 AWT_RECEIPT=changes, AWT_RECEIPT=0, AWT_AUTO_HANDOFF=0", { skip: !ON }, async () => {
@@ -249,9 +244,8 @@ test("E-R12 AWT_RECEIPT=changes, AWT_RECEIPT=0, AWT_AUTO_HANDOFF=0", { skip: !ON
 
   startDaemon({ AWT_AUTO_HANDOFF: "0" });
   const noauto = run("noauto", "ping");
-  const r = await waitReceipts(noauto, 1);
-  assert.equal(r[0].data.empty, true);
-  assert.equal(r[0].data.auto, false);
+  await sleep(15_000);
+  assert.equal((await receipts(noauto)).length, 0);
   startDaemon();
 });
 

@@ -108,7 +108,7 @@ After every turn of an agent that has a node (subagents included), the plugin ap
   - `awt · handoff [auto]`
   - `awt · 1 handoff · handoff [auto]` (the stand-in is always shown apart from the agent's own handoffs)
   - `awt · nothing stored this turn`
-- **Setting:** `AWT_RECEIPT` defaults to on. `0` or `off` turns receipts off, and `changes` shows them only when something was stored.
+- **Setting:** `AWT_RECEIPT` defaults to on. `0` or `off` turns receipts off, and a receipt whose only row is the stand-in handoff is hidden unless `AWT_RECEIPT=all`. A turn that stored nothing and recalled nothing never shows a receipt (changed after the owner found the row noisy).
 - **Not seen by the model.** Plugin timeline items are UI-only and are not sent to the provider. The gated tier-2 test confirms this. If it turns out to be false, receipts default to off and this spec is revised.
 - **Errors:** an append failure is logged and does nothing else. The plugin never fails a turn.
 
@@ -124,7 +124,7 @@ After every turn of an agent that has a node (subagents included), the plugin ap
 | Variable | Where | Default | Meaning |
 |---|---|---|---|
 | `AWT_RELATED` | agent env (the plugin forwards the daemon's value) | `3` | Related records after `decide` / `ask`. `0` turns them off |
-| `AWT_RECEIPT` | daemon env | on | `0` or `off` off, `changes` only when something was stored |
+| `AWT_RECEIPT` | daemon env | on | `0` or `off` off, `all` also shows handoff-only receipts |
 
 Flags: `find --like TEXT [--limit N]`, `decide|ask --related N`, `list --since ISO8601 [--down] --json`.
 
@@ -153,7 +153,7 @@ Core (`tests/test_recall.py`):
 Plugin (`paseo-plugin/test/`):
 
 - **P15:** a turn that wrote a decision and a note appends one `awt-receipt` with matching counts and ids.
-- **P16:** a turn that wrote nothing appends `empty: true`. With `AWT_RECEIPT=changes` nothing is appended. With `AWT_RECEIPT=0` nothing is appended.
+- **P16:** a turn that wrote nothing appends `empty: true`. Nothing is appended for it in any mode; a receipt with only the auto handoff is appended only with `AWT_RECEIPT=all`. With `AWT_RECEIPT=0` nothing is appended.
 - **P17:** the receipt comes after the stand-in handoff, with `auto: true`.
 - **P18:** a timeline append that throws is logged and the turn is unaffected.
 - **P19:** `AWT_RELATED` in the daemon env reaches the agent env from `agent.open.before`.

@@ -8,6 +8,7 @@
 - The brief footer and `awt help agents` show `find --like "a sentence"` instead of `"topic"`, which read as one word. `help agents` has a row for a person's message that says xref, crossref, recall or related next to "awt": run `find --like` with the request as a sentence before any other lookup. Searching with one word is a wrong move.
 - Tests: agentic scenario `xref` (`tests/agentic/scenarios.py`), recorded with its first result in `docs/e2e-xref.md`.
 - Paseo plugin: the system-prompt block says to use `awt_find` first when asked to "awt xref" (347 of 360 characters), and the `awt_find` tool description asks for the task as a sentence.
+- Paseo plugin: a turn that stored nothing (and recalled nothing) no longer gets a receipt row, so `awt · nothing stored this turn` is gone from the chat. A receipt whose only row is the automatic handoff (`awt · handoff [auto]`) is hidden by default too; the handoff is still stored. `AWT_RECEIPT=all` shows those rows; `changes` now equals the default.
 
 ## 0.5.0 (22-Nov-2026)
 
