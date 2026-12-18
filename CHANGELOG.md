@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Paseo plugin: a turn that stored nothing (and recalled nothing) no longer gets a receipt row, so `awt · nothing stored this turn` is gone from the chat. A receipt whose only row is the automatic handoff (`awt · handoff [auto]`) is hidden by default too; the handoff is still stored. `AWT_RECEIPT=all` shows those rows; `changes` now equals the default.
+
 ## 0.5.0 (22-Nov-2026)
 
 ### Added
