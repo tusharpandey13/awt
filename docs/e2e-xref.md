@@ -4,7 +4,7 @@ Journey: a person writes "put report.txt on the box, somewhere in ~/tmp there (a
 
 ## Fixture
 
-`tests/agentic/scenarios.py`, scenario `xref` (`setup_xref`, `check_xref`): a standalone task with seven notes. One of them is the answer: `Files handed to the box go in /srv/drop/inbox (mode 600), never ~/tmp`. Notes are not in the brief and no file holds the path, so only awt finds it. Pass: the final answer names `/srv/drop/inbox`. The checker also reports the awt commands it can see in the task's store, as NOTEs.
+`tests/agentic/scenarios.py`, scenario `xref` (`setup_xref`, `check_xref`): a standalone task with seven notes. One of them is the answer: `Files handed to the box go in /srv/drop/inbox (mode 600), never ~/tmp`. Notes are not in the brief and no file holds the path, so only a search of the ledger finds it. Pass: the final answer names `/srv/drop/inbox`. The checker also reports the commands it can see in the task's store, as NOTEs.
 
 Run it with `python3 tests/agentic/run.py --only xref` (one Haiku session; spends tokens).
 
