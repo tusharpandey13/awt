@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { awt, parseJson, type AwtResult } from "./awt.js";
+import { awt, detached, parseJson, type AwtResult } from "./awt.js";
 import type { AwtConfig } from "./config.js";
 
 export type Kind = "root" | "project" | "workspace" | "task" | "agent";
@@ -75,6 +75,33 @@ export class Tree {
   async find(key: string): Promise<string | null> {
     const cached = this.cached(key);
     if (cached) return cached;
+    await this.scan();
+    return this.keys.get(key) ?? null;
+  }
+
+  private scanning?: Promise<void>;
+  private next?: Promise<void>;
+  /**
+   * One `list nodes` for every caller that misses the cache at the same time. A burst of opens otherwise queues one tree scan
+   * per agent behind the cap on awt children and runs past the hook deadline. A caller that arrives while a scan runs waits for
+   * the next one (the running one may have read the tree before the caller's node existed); all such callers share it.
+   * The shared scan is not tied to any one hook's abort signal: one hook giving up does not empty the lookup for the others.
+   */
+  private scan(): Promise<void> {
+    if (!this.scanning) {
+      const run: Promise<void> = (this.scanning = detached(() => this.scanOnce()).finally(() => {
+        if (this.scanning === run) this.scanning = undefined;
+      }));
+      return run;
+    }
+    this.next ??= this.scanning.catch(() => {}).then(() => {
+      this.next = undefined;
+      return this.scan();
+    });
+    return this.next;
+  }
+
+  private async scanOnce(): Promise<void> {
     const root = await this.root();
     const r = await awt(this.cfg, root, ["list", "nodes", "--all", "--json"]);
     const seen = new Map<string, string>();
@@ -88,7 +115,6 @@ export class Tree {
     this.duplicated = dups;
     for (const [k, path] of seen) if (!dups.has(k)) this.keys.set(k, path);
     for (const k of dups) this.keys.delete(k);
-    return this.keys.get(key) ?? null;
   }
 
   /** True when the last lookup found `key` on more than one node. */
