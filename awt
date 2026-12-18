@@ -2599,6 +2599,7 @@ def cmd_capture(a):
     check("capture", dict(path=path, **{"from": a.from_, "title": a.title, "sha": h}, **({"ref": a.ref} if a.ref else {})))
     head = "---\nsource: %s\ntitle: %s\ncaptured: %s\nref: %s\n---\n\n" % (a.from_, a.title, now(), a.ref or "")
     realdir("context")
+    os.makedirs(P("context"), exist_ok=True)
     tmp = P("context", ".tmp-" + os.urandom(4).hex())
     create(tmp, head + body + "\n")
     os.rename(tmp, P(path))
