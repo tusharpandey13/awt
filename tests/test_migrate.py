@@ -229,18 +229,22 @@ class T(unittest.TestCase):
         self.assertEqual(self.rows("task", os.path.join(self.new, "beta"))[0]["goal"], "Just beta.")
 
     def test_real_tree_copy(self):
-        src = os.path.join(REPO, "..")
-        roots = {os.path.realpath(r) for r in ("/", "/tmp", tempfile.gettempdir(), os.path.expanduser("~"))}
-        if os.path.realpath(src) in roots:
-            self.skipTest("checkout's parent is a temp/system/home root, not a workspace; copying it is unbounded")
+        # a bounded workspace shaped like a real one: this repo (as a nested git repo) beside a couple of siblings
+        name = os.path.basename(REPO)
         cp = os.path.join(self.tmp, "wtcopy")
-        shutil.copytree(src, cp, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(REPO, os.path.join(cp, name), symlinks=True,
+                        ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules"))
+        os.makedirs(os.path.join(cp, name, ".git"))
+        open(os.path.join(cp, name, ".git", "HEAD"), "w").write("ref: refs/heads/main\n")
+        os.makedirs(os.path.join(cp, "scratch", "sub"))
+        open(os.path.join(cp, "scratch", "sub", "a.txt"), "w").write("sibling\n")
+        open(os.path.join(cp, "todo.txt"), "w").write("loose file\n")
         h = tree_hash(cp)
         self.mig(cp, self.new)
         self.assertEqual(h, tree_hash(cp))
         sk = skipped_list(os.path.join(self.new, "legacy", "MIGRATION.md"))
         self.assertEqual(unaccounted(cp, self.new, sk), [])
-        self.assertIn(os.path.basename(os.path.realpath(REPO)), sk)
+        self.assertIn(name, sk)
 
 
 if __name__ == "__main__":
