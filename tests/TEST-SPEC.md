@@ -129,6 +129,11 @@ Names are scenario ids.
 - T26 `ref` on a directory with `.awt/` records `kind=node`, the target's key and a relative path; `ref paseo:agent/x` records `kind=paseo`.
 - T27 A parent's own walks stop at child nodes: with a note and a file in `tasks/x`, the parent's `find` (no flag), `list misc`, resume section 5 and `save` see none of the child's files, and `tasks/` is not listed under `misc`.
 - T28 In a tree node every command the brief prints is `awt`, not `./awt`; a standalone node still prints `./awt`. Section 5 of a task shows commits in its workspace's `repo` ref.
+- T60 A node with a `main` state and a newer `auto` one: `resume` shows `main` in full and `auto` as one `[auto]` line; an `auto`-only node shows it in full. (`test_rollup.py`)
+- T61 A Children line and `list nodes --json` `now` use the newest non-`auto` state; a child with only `auto` shows `[auto]`; the JSON key set is unchanged.
+- T62 A task with no state and an agent child with state: `newest below:` line, no `No handoff yet`; an agent with no state keeps the reminder.
+- T63 project, workspace, task, agent three levels down: the project's Children line shows the agent's state `via` its name, the workspace's too; marking the agent `done` removes it.
+- T64 Roll-up reads at most 60 nodes per brief and 12 per Children line on a 150-child task (counted by nodes loaded, not timing).
 
 **Status**
 - T30 `status done` on a task is refused while a child task is active, an agent has an open question, or an agent has an `unknown` effect. The refusal lists each with its path. Resolving them lets it pass.
