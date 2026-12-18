@@ -148,7 +148,7 @@ test("P17 a handoff the agent wrote is not marked auto", async () => {
 });
 
 test("P18 an append that throws is logged and the turn is unaffected", async () => {
-  const r = mk({}, WS);
+  const r = mk({ AWT_RECEIPT: "all" }, WS);
   const open = await r.call("agent.open.before", openReq("agt_1"));
   r.said.set("agt_1", ["hello"]);
   r.failAppend.on = true;
