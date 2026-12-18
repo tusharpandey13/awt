@@ -52,6 +52,7 @@ Every test and every chaos run ends by checking the ones that apply.
 | I6 | A brief is within its budget: 4,400 chars with no ancestors or children, 7,000 for an agent node, 5,200 otherwise |
 | I7 | Re-running any idempotent operation (`init --key`, `migrate-paseo`) writes no row and changes no file in the tree, apart from rewriting `legacy/paseo-migration.md` |
 | I8 | Existing standalone tests produce byte-identical output to before the change |
+| CP1 | `capture` on a node with no `context/` directory succeeds and writes the file (`test_gaps.py`, issue #39) |
 
 ## Declared effects (`test_awt.py` TestEffects, TestLegacyEffects; `test_gaps.py` DoctorAskRule; chaos `effect-*`)
 
