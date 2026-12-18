@@ -57,6 +57,8 @@ context/ docs/ outbox/ misc/ scratch/
 
 `.awt/events.jsonl`: one JSON object per line, UTF-8, `ensure_ascii=False`, at most 4096 bytes encoded. Written only via one `emit()`: validate, scan, then a single `os.write` on an `O_APPEND` fd. If the file's last byte is not a newline, prepend one to the row (heals a torn tail). A short write is an error.
 
+Text arguments are read as UTF-8 whatever the locale is (C, POSIX, or a legacy codepage): `awt` re-decodes `argv` from the raw bytes, and writes stdout and stderr as UTF-8. A byte sequence that is not UTF-8 is still refused with `... is not valid UTF-8`.
+
 Envelope stamped by `emit`: `v` (2; rows written by awt 0.4 and earlier carry `v` 1 or none and are legacy), `ts` (UTC ISO8601 with microseconds, `YYYY-MM-DDTHH:MM:SS.ffffffZ`; never earlier than any row already in that node's log: it is the larger of the wall clock and the greatest well-formed `ts` in the log plus 1 microsecond), `type`, `host` (`AWT_HOST` when it matches `[A-Za-z0-9._-]{1,64}`, else the machine's name; any other `AWT_HOST` is ignored with one stderr warning), `by` (`--by` value, else `AWT_BY`, else `agent`), `model` (below), and `session` when `AWT_SESSION` is set (a Claude session id; it joins the row to `sessions` in `store.db`).
 
 ### Model tracking

@@ -7,6 +7,7 @@
 Each attack prints one line; a failure prints the seed and the commands that reproduce it.
 Secret-shaped strings are built at runtime so this file contains none.
 """
+import errno
 import argparse, concurrent.futures as cf, datetime, json, os, random, re, shlex, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, zlib
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -132,8 +133,15 @@ class Ctx:
         timeout = timeout or (30 if s.quick else 90)
         s.log("(cd %s && %s)" % (q(cwd or "."), label or " ".join(q(a) for a in argv)))
         t0 = time.time()
-        p = subprocess.Popen(argv, cwd=cwd, env=env if env is not None else s.env(), stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        for attempt in range(50):
+            try:
+                p = subprocess.Popen(argv, cwd=cwd, env=env if env is not None else s.env(), stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                break
+            except OSError as x:  # ETXTBSY: another thread forked while this file's copy was still open for write; it clears in milliseconds
+                if x.errno != errno.ETXTBSY or attempt == 49:
+                    raise
+                time.sleep(0.05)
         hung = False
         try:
             ob, eb = p.communicate(stdin, timeout=timeout)
