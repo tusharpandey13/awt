@@ -57,7 +57,7 @@ export function rig(extraEnv: Record<string, string | undefined> = {}, workspace
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), "awtplug-")));
   const root = join(tmp, "root");
   const projectsFile = join(tmp, "projects.json");
-  const env: Record<string, string | undefined> = { ...process.env, AWT_DIR: undefined, HOME: tmp, AWT_BIN: AWT, AWT_ROOT: root, AWT_TIMEOUT_MS: "60000", AWT_HOOK_MS: "60000", AWT_PASEO_PROJECTS: projectsFile, GIT_CONFIG_GLOBAL: "/dev/null", AWT_STORE: join(tmp, "store"), AWT_PASEO_HOME: join(tmp, "paseo-home"), AWT_PIPE: "0", AWT_PIPE_DELAY_MS: "20", ...extraEnv };
+  const env: Record<string, string | undefined> = { ...process.env, AWT_DIR: undefined, HOME: tmp, AWT_BIN: AWT, AWT_ROOT: root, AWT_TIMEOUT_MS: "60000", AWT_HOOK_MS: extraEnv.AWT_TIMEOUT_MS ?? "60000", AWT_PASEO_PROJECTS: projectsFile, GIT_CONFIG_GLOBAL: "/dev/null", AWT_STORE: join(tmp, "store"), AWT_PASEO_HOME: join(tmp, "paseo-home"), AWT_PIPE: "0", AWT_PIPE_DELAY_MS: "20", ...extraEnv };
   for (const k of ["AWT_DIR", ...Object.keys(extraEnv)]) if (env[k] === undefined) delete env[k]; // undefined means truly unset
   const hooks = new Map<string, Handler>();
   const logs: string[] = [];

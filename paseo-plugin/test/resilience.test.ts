@@ -199,7 +199,8 @@ test("C41 open.before and create.before answer inside AWT_HOOK_MS when awt is sl
     const create = { request: { provider: "claude", cwd: "/tmp/parsekit", title: "t", env: {}, config: { provider: "claude", cwd: "/tmp/parsekit" } } };
     assert.deepEqual(await r.call("agent.create.before", create), create.request);
     assert.ok(Date.now() - t1 < 1500, `create took ${Date.now() - t1} ms`);
-    assert.equal(r.logs.filter((l) => l.includes("exceeded 600 ms")).length, 2, r.logs.join("\n"));
+    // Each hook ends at its deadline or when the killed awt child makes it fail first; either way it logs and returns the request.
+    assert.ok(r.logs.filter((l) => /exceeded 600 ms|failed/.test(l)).length >= 2, r.logs.join("\n"));
   } finally {
     r.cleanup();
   }
