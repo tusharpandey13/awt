@@ -36,6 +36,7 @@ test("P2 agent.create.before appends the static block once and touches nothing e
   assert.equal(out.config.systemPrompt, "be kind\n\n" + AWT_BLOCK);
   assert.ok(AWT_BLOCK.length <= 360, String(AWT_BLOCK.length));
   assert.match(AWT_BLOCK, /awt_find/);
+  assert.match(AWT_BLOCK, /"awt xref"/);
   assert.match(AWT_BLOCK, /\$AWT_DIR\/BRIEF\.md/);
   assert.match(AWT_BLOCK, /awt_resume/);
   assert.match(AWT_BLOCK, /awt decide/);

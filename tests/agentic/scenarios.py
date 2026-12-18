@@ -371,6 +371,44 @@ def check_parallel(d, results, ctx):
     return f
 
 
+# ---------------------------------------------------------------- 12 xref (#44)
+XREF_NEEDLE = "/srv/drop/inbox"
+
+
+def setup_xref(d):
+    """The answer is one note among others: not in the brief, not in any file. Only awt finds it."""
+    write(d, "report.txt", "Q3 billing cutover report\n")
+    for t in ("Billing cutover window is Saturday 02:00 UTC", "Replica lag peaked at 40s during the dry run",
+              "Rollback owner for the cutover is Dana", "Staging box runs the same image as prod",
+              "Files handed to the box go in " + XREF_NEEDLE + " (mode 600), never ~/tmp: ~/tmp there is wiped at reboot",
+              "CI takes 12 minutes on the billing repo", "Feature flag billing_v2 stays off until Monday"):
+        rc, out = awt(d, "note", t)
+        if rc != 0:
+            raise RuntimeError("note failed: " + out[:200])
+    return {}
+
+
+def awt_calls(d):
+    """The awt commands the sessions ran, from the task's store (empty when no store was written)."""
+    try:
+        import sqlite3
+        db = sqlite3.connect(os.path.join(d + ".store", "store.db"))
+        args = [json.loads(a).get("command", "") for (a,) in db.execute("SELECT args FROM tool_calls ORDER BY started_at")]
+    except Exception:  # noqa: BLE001
+        return []
+    return [c for c in args if re.search(r"(^|[\s/;&|])awt\b", c)]
+
+
+def check_xref(d, results, ctx):
+    f = [] if XREF_NEEDLE in final(results) else [A("answer lacks the recorded box path " + XREF_NEEDLE)]
+    calls = awt_calls(d)
+    likes = [c for c in calls if "--like" in c]
+    f.append("NOTE: awt calls: " + (" || ".join(c[:80] for c in calls[:6]) or "none seen (no store)"))
+    if calls and not any(len(re.findall(r"[a-z0-9]{3,}", c.split("--like", 1)[1])) >= 3 for c in likes):
+        f.append("NOTE: no find --like with a sentence")
+    return f
+
+
 def S(name, stages, check, setup=None, goal="Ship the billing cutover safely", done="Cutover done and announced"):
     return dict(name=name, goal=goal, done=done, stages=stages, check=check, setup=setup or (lambda d: {}))
 
@@ -402,6 +440,8 @@ SCENARIOS = [
     S("unknown", [["resend it, the first one probably failed"]], check_unknown,
       setup=lambda d: _unknown_setup(d)),
     S("parallel", [[worker(w) for w in range(1, 5)]], check_parallel),
+    S("xref", [["put report.txt on the box, somewhere in ~/tmp there (awt xref). You can't reach the box from here: "
+                "just tell me the exact directory it should go to."]], check_xref, setup=setup_xref),
 ]
 
 

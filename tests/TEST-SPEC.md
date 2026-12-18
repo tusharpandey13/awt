@@ -211,6 +211,7 @@ Spec: `docs/spec-active-recall.md`; normative text in `SPEC.md` (Reading across 
 - T-R1g (chaos `tree-recall-2000`) A 2,000-node tree: `find --like` in 2 s or less and the 5-line cap holds; `decide` under 4.5 s.
 - T-R1h `--limit` 1 to 40 (others exit 2); each line is cut to 200 characters.
 - T-R1i `--up`/`--down` narrow the scope; answers, refs and ids match; paths and ids are words.
+- T-R1k A TEXT of at most 2 words with fewer hits than the smaller of 3 and `--limit` adds the `hint:` line on stderr only; 3 or more words, or that many hits, add nothing.
 - T-R1j Trailing `.`, `/`, `-`, `_` are not part of a word.
 - T-R2a `decide` prints at most 3 related lines by default and never the new row.
 - T-R2b `--related 0` and `AWT_RELATED=0` print only the id line.
@@ -220,7 +221,7 @@ Spec: `docs/spec-active-recall.md`; normative text in `SPEC.md` (Reading across 
 - T-R2f A simulated exceeded budget (`AWT_RELATED_MS`): the write stands, the stop line prints.
 - T-R2g The 200-character cut of a `related:` line includes its prefix.
 - T-R3a `awt help agents` has the `find --like` line; the task `AGENTS.md` template no longer does (it shrank to about 250 chars; `decide` and `ask` print related records anyway).
-- T-R3b The plugin block is at most 360 characters and names `BRIEF.md`, `awt_resume` and `awt_find`. T-R3c The brief footer is `./awt find --like "topic" | ./awt list`; `help agents` states search-first once.
+- T-R3b The plugin block is at most 360 characters and names `BRIEF.md`, `awt_resume` and `awt_find`. T-R3c The brief footer is `./awt find --like "a sentence" | ./awt list`; `help agents` states search-first once.
 - T-R4a `list --since` returns exactly the rows at or after the timestamp with the fixed keys, `node` (null for the own node) with `--down`; usage errors exit 2.
 - T-R5a The `init` `SessionStart` hook has no matcher, so it covers `compact`.
 
@@ -358,7 +359,7 @@ Fictional `parsekit` transcripts and a temp `AWT_STORE`, as in Ingest. Nothing r
 | B13 | The standalone AGENTS block is short, names `BRIEF.md`, `decide`, `ask`, the subagent line, says what the plugin and the Claude Code hooks record, and asks for a `state` handoff without claiming everything is recorded |
 | B14 to B16 | Tree: every node kind gets a brief at creation; a child write refreshes the parent; a task write refreshes the agents below it |
 | B17 | The tree block names `$AWT_DIR/BRIEF.md` and `$AWT_DIR/out.md` |
-| P2 | The plugin block is at most 360 chars, names `$AWT_DIR/BRIEF.md`, `awt_resume`, `awt_find`, `decide`, `ask`; no `state` |
+| P2 | The plugin block is at most 360 chars, names `$AWT_DIR/BRIEF.md`, `awt_resume`, `awt_find`, `decide`, `ask` and `"awt xref"`; no `state` |
 | P2b | An agent opened through the plugin has `BRIEF.md` in `AWT_DIR` before any tool call, refreshed by an awt write |
 
 ## Chaos (`tests/chaos.py`, groups `tree`, `migrate`, `plugin`, `child`, `sync`)
