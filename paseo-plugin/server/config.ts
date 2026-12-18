@@ -11,8 +11,8 @@ export interface AwtConfig {
   autoHandoff: boolean;
   /** After a turn that shows a completed compaction, send the agent its brief again. Off unless AWT_COMPACT_BRIEF=1: the brief shows in the chat as a user message the owner did not send, and reads to the agent as an instruction to carry on. */
   compactBrief: boolean;
-  /** After each turn, a timeline row shows what awt stored: `on` (default), `changes` (only when something was stored) or `off` (AWT_RECEIPT=0 or off). */
-  receipt: "on" | "changes" | "off";
+  /** After each turn, a timeline row shows what awt stored: `on` (default: only when the agent or a tool stored something; a turn with nothing stored, or only the stand-in handoff, shows no row), `changes` (same as on), `all` (also the rows whose only content is the stand-in handoff) or `off` (AWT_RECEIPT=0 or off). */
+  receipt: "on" | "changes" | "all" | "off";
   /** AWT_RELATED of the daemon, passed on to agents as it is (awt validates it). Empty or unset: not passed. */
   related: string | null;
   /** AWT_RECALL and AWT_RECALL_SCOPE of the daemon, passed on to agents as they are (awt validates them). Empty or unset: not passed. */
@@ -38,11 +38,11 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): AwtConfig {
     nudge: env.AWT_NUDGE === "1",
     autoHandoff: env.AWT_AUTO_HANDOFF !== "0",
     compactBrief: env.AWT_COMPACT_BRIEF === "1",
-    receipt: env.AWT_RECEIPT === "0" || env.AWT_RECEIPT === "off" ? "off" : env.AWT_RECEIPT === "changes" ? "changes" : "on",
+    receipt: env.AWT_RECEIPT === "0" || env.AWT_RECEIPT === "off" ? "off" : env.AWT_RECEIPT === "changes" ? "changes" : env.AWT_RECEIPT === "all" ? "all" : "on",
     related: env.AWT_RELATED || null,
     recall: env.AWT_RECALL || null,
     recallScope: env.AWT_RECALL_SCOPE || null,
-    receiptBad: !["", "0", "off", "1", "on", "changes", undefined].includes(env.AWT_RECEIPT),
+    receiptBad: !["", "0", "off", "1", "on", "changes", "all", undefined].includes(env.AWT_RECEIPT),
     projectsFile: env.AWT_PASEO_PROJECTS || join(env.PASEO_HOME || join(env.HOME || homedir(), ".paseo"), "projects", "projects.json"),
     store: env.AWT_STORE || join(data, "awt-store"),
     env,

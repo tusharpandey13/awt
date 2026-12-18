@@ -40,7 +40,7 @@ test("P15 a turn that wrote a decision and a note appends one receipt with match
   // rows written before the turn began are not counted
   await begin(r, "agt_1", "t2");
   await end(r, "agt_1", "t2");
-  assert.equal(r.appended[1].item.data.empty, true);
+  assert.equal(r.appended.length, 1, "a turn that stored nothing gets no receipt");
 });
 
 test("P15 the receipt names at most 5 ids and counts a subagent's rows under the agent", async () => {
@@ -59,25 +59,25 @@ test("P15 the receipt names at most 5 ids and counts a subagent's rows under the
 
 test("P15 failed and canceled turns, and subagent turns, get a receipt too", async () => {
   const r = mk({}, WS);
-  await r.call("agent.open.before", openReq("agt_1"));
-  await r.call("agent.open.before", openReq("agt_2", { labels: { "paseo.parent-agent-id": "agt_1" } }));
+  const o1 = await r.call("agent.open.before", openReq("agt_1"));
+  const o2 = await r.call("agent.open.before", openReq("agt_2", { labels: { "paseo.parent-agent-id": "agt_1" } }));
   for (const outcome of [{ kind: "failed", error: { message: "x" } }, { kind: "canceled", reason: "user" }]) {
     await begin(r, "agt_1", "t");
+    r.awt(o1.env.AWT_DIR, "note", `stored in a ${outcome.kind} turn`);
     await end(r, "agt_1", "t", outcome);
   }
   await begin(r, "agt_2", "t", { parentAgentId: "agt_1" });
+  r.awt(o2.env.AWT_DIR, "note", "stored in a subagent turn");
   await end(r, "agt_2", "t", done, { parentAgentId: "agt_1" });
   assert.deepEqual(r.appended.map((a) => a.id), ["agt_1", "agt_1", "agt_2"]);
 });
 
-test("P16 a turn that wrote nothing says so; AWT_RECEIPT=changes and =0 append nothing", async () => {
+test("P16 a turn that wrote nothing gets no receipt in any mode; =0 appends nothing at all", async () => {
   const on = mk({}, WS);
   await on.call("agent.open.before", openReq("agt_1"));
   await begin(on, "agt_1", "t1");
   await end(on, "agt_1", "t1");
-  assert.equal(on.appended.length, 1);
-  assert.deepEqual(on.appended[0].item.data, { node: on.appended[0].item.data.node, counts: {}, ids: [], auto: false, empty: true });
-  assert.equal(receiptLine(on.appended[0].item.data), "awt · nothing stored this turn");
+  assert.equal(on.appended.length, 0);
 
   for (const mode of ["changes", "0", "off"]) {
     const r = mk({ AWT_RECEIPT: mode }, WS);
@@ -101,15 +101,30 @@ test("P16 AWT_RECEIPT=changes hides a receipt whose only row is the stand-in han
   assert.equal(r.appended.length, 0);
 
   const bad = mk({ AWT_RECEIPT: "sometimes" }, WS);
-  await bad.call("agent.open.before", openReq("agt_1"));
+  const bo = await bad.call("agent.open.before", openReq("agt_1"));
   await begin(bad, "agt_1", "t1");
+  bad.awt(bo.env.AWT_DIR, "note", "stored so a receipt shows");
   await end(bad, "agt_1", "t1");
   assert.equal(bad.appended.length, 1);
   assert.equal(bad.logs.filter((l) => /AWT_RECEIPT/.test(l)).length, 1);
 });
 
-test("P17 the receipt comes after the stand-in handoff and marks it auto", async () => {
+test("P17 a turn whose only row is the stand-in handoff shows no row by default; the handoff is still stored", async () => {
   const r = mk({}, WS);
+  const open = await r.call("agent.open.before", openReq("agt_1"));
+  r.said.set("agt_1", ["Fixed the tokenizer; tests green."]);
+  await begin(r, "agt_1", "t1");
+  await end(r, "agt_1", "t1");
+  assert.equal(r.appended.length, 0);
+  assert.equal(r.rows(open.env.AWT_DIR, "state").filter((s) => s.scope === "auto").length, 1);
+  await begin(r, "agt_1", "t2");
+  r.awt(open.env.AWT_DIR, "decide", "Retry with jitter", "--why", "clients synchronise");
+  await end(r, "agt_1", "t2");
+  assert.equal(r.appended.length, 1); // a turn with something recorded on purpose keeps its row, auto handoff or not
+});
+
+test("P17 the receipt comes after the stand-in handoff and marks it auto (AWT_RECEIPT=all)", async () => {
+  const r = mk({ AWT_RECEIPT: "all" }, WS);
   await r.call("agent.open.before", openReq("agt_1"));
   r.said.set("agt_1", ["Fixed the tokenizer; tests green."]);
   await begin(r, "agt_1", "t1");
@@ -178,7 +193,7 @@ test("P20 the renderer schema rejects an unknown version or bad data without thr
 });
 
 test("P21 after a plugin restart, an agent whose node exists gets the auto handoff and a receipt; one with no node gets neither", async () => {
-  const r = mk({}, WS);
+  const r = mk({ AWT_RECEIPT: "all" }, WS);
   const open = await r.call("agent.open.before", openReq("agt_1"));
   r.restart(); // new process: no agent.open.before seen for agt_1
   r.said.set("agt_1", ["Fixed the tokenizer; tests green."]);

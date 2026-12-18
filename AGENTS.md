@@ -144,7 +144,7 @@ Settings, read from the daemon's environment:
 | `AWT_RELATED` | `3` | Related records `decide` and `ask` print after writing (0 to 20; 0 is off). Forwarded to every agent's environment |
 | `AWT_RECALL` | `shadow` | Passive recall at an agent's first prompt and after a compaction or `/clear`: `on` injects up to 5 related records, `shadow` (default) only logs which it would have injected, `0` or `off` disables it. Forwarded to every agent's environment |
 | `AWT_RECALL_SCOPE` | `project` | Where passive recall looks: `project`, `workspace` or `tree`. Forwarded to every agent's environment |
-| `AWT_RECEIPT` | on | `0` turns off the per-turn receipt line in the chat; `changes` shows it only when something was stored |
+| `AWT_RECEIPT` | on | `0` turns off the per-turn receipt line in the chat; by default a turn with nothing stored, or only the stand-in handoff, shows none; `all` shows the handoff-only line too |
 | `AWT_NUDGE` | off | `1` sends a follow-up prompt when an agent ends a turn without a handoff. Off by default: it adds a visible message and a model turn to the chat |
 
 To upgrade, install again with the new `--ref`. To remove: `paseo plugin remove awt`; the tree stays on disk.
