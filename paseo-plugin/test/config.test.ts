@@ -8,6 +8,7 @@ test("defaults: AWT_BIN awt, 5000 ms, root under XDG_DATA_HOME or ~/.local/share
   const c = readConfig({});
   assert.equal(c.bin, "awt");
   assert.equal(c.timeoutMs, 5000);
+  assert.equal(c.hookMs, 1200);
   assert.equal(c.root, join(homedir(), ".local", "share", "awt"));
   assert.equal(readConfig({ XDG_DATA_HOME: "/x/data" }).root, "/x/data/awt");
 });
@@ -30,4 +31,11 @@ test("AWT_COMPACT_BRIEF is off unless it is 1", () => {
   assert.equal(readConfig({}).compactBrief, false);
   assert.equal(readConfig({ AWT_COMPACT_BRIEF: "1" }).compactBrief, true);
   assert.equal(readConfig({ AWT_COMPACT_BRIEF: "0" }).compactBrief, false);
+});
+
+test("the blocking-hook deadline is AWT_HOOK_MS, never above AWT_TIMEOUT_MS, and bad values fall back", () => {
+  assert.equal(readConfig({ AWT_HOOK_MS: "700" }).hookMs, 700);
+  assert.equal(readConfig({ AWT_HOOK_MS: "9000" }).hookMs, 5000);
+  assert.equal(readConfig({ AWT_HOOK_MS: "500", AWT_TIMEOUT_MS: "300" }).hookMs, 300);
+  for (const bad of ["0", "-3", "soon", ""]) assert.equal(readConfig({ AWT_HOOK_MS: bad }).hookMs, 1200);
 });

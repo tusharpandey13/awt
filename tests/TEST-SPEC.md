@@ -22,7 +22,7 @@ Companion to `SPEC.md`. It covers the node tree, the Paseo plugin and `migrate-p
 | `tests/test_detect.py` | Detected effects: rules, keys, resend `ask`, declared matching, secrets, silence | always |
 | `tests/test_hooks.py` | Compaction context: settings merge, `AWT_DIR` gate, framing line, doctor, the opencode plugin and pi extension loaded by node against fake hosts | always (the node part needs Node) |
 | `tests/test_docs.py` | Existing. Extended: every `awt` command shown in the docs and the tree-form `AGENTS.md` block uses real verbs and flags | always |
-| `tests/chaos.py` | Existing. New attacks in groups `tree`, `migrate`; the plugin attacks (C30-C40) are in `paseo-plugin/test/resilience.test.ts` | `--quick` in CI, full nightly |
+| `tests/chaos.py` | Existing. New attacks in groups `tree`, `migrate`; the plugin attacks (C30-C42) are in `paseo-plugin/test/resilience.test.ts` | `--quick` in CI, full nightly |
 | `paseo-plugin/test/*.test.ts` | Plugin hooks, driven by recorded payloads against real `awt` | always (needs Node) |
 | `paseo-plugin/test/daemon.test.ts` | Plugin in a real daemon with a scripted agent | gated: `AWT_E2E_PASEO=1` or auto when `paseo` is on `PATH` |
 | `tests/agentic/scenarios.py` | Existing. New scenarios `tree-resume`, `subagent`, `cross-ref`, `switch-task` | on demand, spends tokens |
@@ -392,6 +392,8 @@ Same style as today: seeded, one line per attack, a failure prints the seed and 
 - C35 *No dir, no nudge.* An agent that never got an `AWT_DIR` is never nudged.
 - C36 *Duplicate keys.* The same key on nodes at two depths: logged, the agent is untouched, other agents are unaffected.
 - C37 *Slow but working awt.* Each call succeeds but the chain exceeds the deadline: `open.before` returns the request unchanged at the deadline.
+- C41 *Slow awt, long `AWT_TIMEOUT_MS`.* With `AWT_HOOK_MS` short and every awt call slower than it, `open.before` and `create.before` each return the request unchanged inside the hook deadline, not the long one.
+- C42 *Warm reopen.* Reopening an agent whose node exists spawns no awt process.
 - C38 *Cancel.* An aborted hook signal kills the running `awt` children.
 - C39 *Env.* The harness environment reaches every `awt` child.
 - C40 *Moved node.* A node moved or broken while the daemon runs is found again.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, afterEach } from "node:test";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentPayload, AWT, openReq, rig, type Rig } from "./harness.js";
@@ -182,6 +182,49 @@ test("C37 one deadline covers the whole open.before chain, not each awt call", a
   assert.deepEqual(await r.call("agent.open.before", req), req.request); // every call works, the chain does not fit
   assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
   assert.ok(r.logs.some((l) => l.includes("exceeded")), r.logs.join("\n"));
+});
+
+test("C41 open.before and create.before answer inside AWT_HOOK_MS when awt is slow, though AWT_TIMEOUT_MS is long", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "awtslow2-"));
+  const bin = join(tmp, "slow-awt");
+  writeFileSync(bin, `#!/bin/sh\nsleep 3\nexec "${AWT}" "$@"\n`);
+  chmodSync(bin, 0o755);
+  const r = mk({ AWT_BIN: bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "600" }, WS);
+  try {
+    const t0 = Date.now();
+    const req = openReq("agt_1");
+    assert.deepEqual(await r.call("agent.open.before", req), req.request);
+    assert.ok(Date.now() - t0 < 1500, `open took ${Date.now() - t0} ms`);
+    const t1 = Date.now();
+    const create = { request: { provider: "claude", cwd: "/tmp/parsekit", title: "t", env: {}, config: { provider: "claude", cwd: "/tmp/parsekit" } } };
+    assert.deepEqual(await r.call("agent.create.before", create), create.request);
+    assert.ok(Date.now() - t1 < 1500, `create took ${Date.now() - t1} ms`);
+    // Each hook ends at its deadline or when the killed awt child makes it fail first; either way it logs and returns the request.
+    assert.ok(r.logs.filter((l) => /exceeded 600 ms|failed/.test(l)).length >= 2, r.logs.join("\n"));
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("C42 a reopen of a known agent runs no awt process", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "awtcount-"));
+  const bin = join(tmp, "count-awt");
+  writeFileSync(bin, `#!/bin/sh\necho x >> "${tmp}/calls"\nexec "${AWT}" "$@"\n`);
+  chmodSync(bin, 0o755);
+  const r = mk({ AWT_BIN: bin }, WS);
+  try {
+    const first = await r.call("agent.open.before", openReq("agt_1"));
+    const calls = () => (existsSync(join(tmp, "calls")) ? readFileSync(join(tmp, "calls"), "utf8").split("\n").filter(Boolean).length : 0);
+    const afterCreate = calls();
+    assert.ok(afterCreate > 0);
+    const t0 = Date.now();
+    const again = await r.call("agent.open.before", openReq("agt_1", { reason: "resume" }));
+    assert.equal(again.env.AWT_DIR, first.env.AWT_DIR);
+    assert.equal(calls(), afterCreate, "a warm reopen spawned awt");
+    assert.ok(Date.now() - t0 < 1000);
+  } finally {
+    r.cleanup();
+  }
 });
 
 test("C38 a cancelled hook kills its awt children", async () => {
