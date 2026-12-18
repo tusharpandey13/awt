@@ -161,10 +161,10 @@ async function safe<T>(log: Log, what: string, fallback: T, fn: () => Promise<T>
 }
 
 /**
- * One deadline for a whole waiting hook (`cfg.timeoutMs`, not per awt call). On expiry, or when the daemon cancels the hook,
+ * One deadline for a whole waiting hook (`ms`, default `cfg.timeoutMs`; the hooks the daemon waits for pass `cfg.hookMs`; not per awt call). On expiry, or when the daemon cancels the hook,
  * the running awt children are killed and the request goes through unchanged.
  */
-async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: Log, what: string, fallback: T, fn: () => Promise<T>): Promise<T> {
+async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: Log, what: string, fallback: T, fn: () => Promise<T>, ms: number = cfg.timeoutMs): Promise<T> {
   const ac = new AbortController();
   const cancel = () => ac.abort();
   signal?.addEventListener("abort", cancel, { once: true });
@@ -172,10 +172,10 @@ async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: L
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<T>((resolve) => {
     timer = setTimeout(() => {
-      log(`awt plugin: ${what} exceeded ${cfg.timeoutMs} ms; continuing without awt`);
+      log(`awt plugin: ${what} exceeded ${ms} ms; continuing without awt`);
       cancel();
       resolve(fallback);
-    }, cfg.timeoutMs);
+    }, ms);
   });
   try {
     return await Promise.race([safe(log, what, fallback, () => withSignal(ac.signal, fn)), late]);
@@ -186,6 +186,8 @@ async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: L
 }
 
 const REFRESH_MS = 1500;
+/** The snapshot read inside a hook the daemon waits for gets at most this long; the model then falls back to the last one seen. */
+const OPEN_REFRESH_MS = 400;
 
 /**
  * Model tracking. Paseo hands plugins no model on the agent (`PluginHookAgent`, `PluginSessionOpenRequest`) and none when an agent is
@@ -203,14 +205,14 @@ function modelTracker() {
       if (m) hints.set(key(config.provider, config.cwd, config.title), m);
     },
     /** `refresh` false: skip the daemon round trip (a session that is still opening has no snapshot). */
-    async of(agent: { id: string; provider: string; cwd: string; title?: string | null }, ctx: PluginHookContext, refresh = true): Promise<string> {
+    async of(agent: { id: string; provider: string; cwd: string; title?: string | null }, ctx: PluginHookContext, refresh = true, refreshMs = REFRESH_MS): Promise<string> {
       const k = key(agent.provider, agent.cwd, agent.title);
       let resolved: string | undefined;
       if (refresh) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           const handle = ctx.paseo.agents.ref(agent.id);
-          await Promise.race([handle.refresh(), new Promise((r) => (timer = setTimeout(r, REFRESH_MS)))]);
+          await Promise.race([handle.refresh(), new Promise((r) => (timer = setTimeout(r, refreshMs)))]);
           resolved = handle.runtimeInfo?.model?.trim() || undefined;
         } catch {
           // no snapshot: fall through to the configured model
@@ -440,7 +442,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       models.hint(request.config);
       const model = request.config.model?.trim();
       return { ...request, ...(model ? { env: { ...request.env, AWT_MODEL: model } } : {}), config: { ...request.config, systemPrompt: withBlock(request.config.systemPrompt) } };
-    });
+    }, cfg.hookMs);
   }));
 
   add(server.addHook("agent.open.before", async ({ request }, ctx) => {
@@ -449,13 +451,18 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     const labelled = parentFromLabels(request.labels);
     if (labelled) parents.set(request.agentId, labelled);
     return within(cfg, ctx.signal, log, "agent.open.before", request, async () => {
-      // A session that is still being created has no snapshot to read; reopening one does.
-      const model = await models.of({ id: request.agentId, provider: request.provider, cwd: request.cwd, title: request.title }, ctx, request.reason !== "create");
-      const node = await withModel(model, () => agentNode({ id: request.agentId, workspaceId: request.workspaceId, cwd: request.cwd, title: request.title, provider: request.provider, labels: request.labels }, ctx));
+      // The node lookup (cached after the first, so no awt call on a reopen) and the snapshot read run side by side. A session that is
+      // still being created has no snapshot to read; reopening one does, for at most OPEN_REFRESH_MS.
+      const key = `paseo:agent/${request.agentId}`;
+      const [model, found] = await Promise.all([
+        models.of({ id: request.agentId, provider: request.provider, cwd: request.cwd, title: request.title }, ctx, request.reason !== "create", OPEN_REFRESH_MS),
+        tree.find(key).catch(() => null),
+      ]);
+      const node = found ?? (await withModel(model, () => agentNode({ id: request.agentId, workspaceId: request.workspaceId, cwd: request.cwd, title: request.title, provider: request.provider, labels: request.labels }, ctx)));
       withDir.add(request.agentId);
       const env = { ...request.env, AWT_DIR: node, AWT_BY: request.agentId, AWT_MODEL: model, ...(cfg.related ? { AWT_RELATED: cfg.related } : {}), ...(cfg.recall ? { AWT_RECALL: cfg.recall } : {}), ...(cfg.recallScope ? { AWT_RECALL_SCOPE: cfg.recallScope } : {}) };
       return { ...request, env, tools: [...request.tools.filter((t) => t.name !== "awt_resume" && t.name !== "awt_find"), awtResume, awtFind] };
-    });
+    }, cfg.hookMs);
   }));
 
   add(server.addHook("agent.create.after", async ({ agent }, ctx) => {

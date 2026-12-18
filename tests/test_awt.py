@@ -25,6 +25,9 @@ class Base(unittest.TestCase):
         self.env = dict(os.environ, HOME=self.tmp, **GITENV)
         self.env.pop("AWT_DIR", None)
         self.env.pop("AWT_BY", None)
+        # No test may reach the owner's live store or node tree through an inherited variable: HOME is the temp dir, so the defaults land there.
+        for k in ("AWT_ROOT", "AWT_STORE", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+            self.env.pop(k, None)
         self.env["AWT_MODEL"] = "claude-test-1"  # doctor warns on unknown:* models; tests/test_model.py covers the unset case
 
     def awt(self, *args, root=None, **kw):
