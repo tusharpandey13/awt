@@ -7,6 +7,8 @@ export interface AwtConfig {
   timeoutMs: number;
   /** One deadline for each hook the daemon waits for (`agent.create.before`, `agent.open.before`). Kept below the daemon-side host's hook budget (2000 ms in paseo-pipeline); never above `timeoutMs`. */
   hookMs: number;
+  /** The deadline of one detached job (the work of an after-hook, which returns at once and runs behind it, one job at a time per agent). On expiry its awt children are killed and the job is dropped with a log line; the next job starts. AWT_DETACH_MS, default 30000. */
+  detachMs: number;
   /** Send a follow-up prompt asking for a handoff. Off unless AWT_NUDGE=1. */
   nudge: boolean;
   /** At the end of a turn with no handoff, record the agent's last message as state in scope `auto`. On unless AWT_AUTO_HANDOFF=0. */
@@ -34,12 +36,14 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): AwtConfig {
   const data = env.XDG_DATA_HOME || join(homedir(), ".local", "share");
   const timeout = Number(env.AWT_TIMEOUT_MS);
   const hook = Number(env.AWT_HOOK_MS);
+  const detach = Number(env.AWT_DETACH_MS);
   const timeoutMs = Number.isFinite(timeout) && timeout > 0 ? timeout : 5000;
   return {
     bin: env.AWT_BIN || "awt",
     root: env.AWT_ROOT || join(data, "awt"),
     timeoutMs,
     hookMs: Math.min(Number.isFinite(hook) && hook > 0 ? hook : 1200, timeoutMs),
+    detachMs: Number.isFinite(detach) && detach > 0 ? detach : 30000,
     nudge: env.AWT_NUDGE === "1",
     autoHandoff: env.AWT_AUTO_HANDOFF !== "0",
     compactBrief: env.AWT_COMPACT_BRIEF === "1",

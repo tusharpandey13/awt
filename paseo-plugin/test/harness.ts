@@ -46,6 +46,10 @@ export interface Rig {
   /** The environment the plugin was started with; edit it, then `restart()`, to change the plugin's config. */
   env: Record<string, string | undefined>;
   call(name: string, payload: unknown): Promise<any>;
+  /** The hook alone: returns when the hook does, with any detached work still running. */
+  callNow(name: string, payload: unknown): Promise<any>;
+  /** Resolves when all detached hook work handed in so far is done. */
+  settled(): Promise<void>;
   hooks: Map<string, Handler>;
   /** A new plugin process on the same tree: empty caches. */
   restart(): void;
@@ -75,7 +79,7 @@ export function rig(extraEnv: Record<string, string | undefined> = {}, workspace
   const items = new Map<string, unknown[]>();
   const failRespond = { on: false };
   const runtime = new Map<string, string | null>();
-  let stop: { idle: () => Promise<void> } = { idle: async () => {} };
+  let stop: { idle: () => Promise<void>; settled: () => Promise<void> } = { idle: async () => {}, settled: async () => {} };
   const start = () => (stop = registerHooks({ addHook: (name: string, fn: Handler) => (hooks.set(name, fn), () => hooks.delete(name)) } as any, env, (m) => logs.push(m)));
   start();
   // Typed against the SDK, so a mock cannot drift from the real shapes.
@@ -101,11 +105,20 @@ export function rig(extraEnv: Record<string, string | undefined> = {}, workspace
   return {
     env, tmp, root, store: join(tmp, "store"), runtime, models: runtime, idle: () => stop.idle(), projectsFile, writeProjects: (rows) => writeFileSync(projectsFile, JSON.stringify(rows)), logs, sent, said, pages, items, answered, appended, failAppend, failRespond, refetchOpts, failRefetch, sendMode, hooks,
     restart: () => (hooks.clear(), void start()),
+    // The after-hooks return at once and run their awt work detached; `call` waits for that work too, so a test sees the finished effect.
     call: async (name, payload) => {
+      const h = hooks.get(name);
+      if (!h) throw new Error("no hook " + name);
+      const out = await h(payload, ctx);
+      await stop.settled();
+      return out;
+    },
+    callNow: async (name, payload) => {
       const h = hooks.get(name);
       if (!h) throw new Error("no hook " + name);
       return h(payload, ctx);
     },
+    settled: () => stop.settled(),
     awt: (dir, ...args) => run(dir, args),
     nodes: () => (existsSync(join(root, ".awt")) ? JSON.parse(run(root, ["list", "nodes", "--all", "--json"])) : []),
     rows: (node, type) => readFileSync(join(node, ".awt", "events.jsonl"), "utf8").split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l)).filter((r) => !type || r.type === type),
