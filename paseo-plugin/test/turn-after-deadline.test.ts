@@ -17,11 +17,12 @@ const completed = { kind: "completed" };
 const WORKSPACE = { id: "wks_1", projectId: "prj_1", cwd: "/tmp/parsekit", name: "main", archivedAt: null };
 
 /** An awt that is slow while the flag file exists (SECS seconds per call) and the real one otherwise. */
-function slowAwt(secs: number) {
+function slowAwt(secs: number, once = false) {
   const tmp = mkdtempSync(join(tmpdir(), "awtturn-"));
   const flag = join(tmp, "slow");
   const bin = join(tmp, "awt");
-  writeFileSync(bin, `#!/bin/sh\n[ -e "${flag}" ] && sleep ${secs}\nexec "${AWT}" "$@"\n`);
+  // `once`: only the first call after `slow()` is slow; the flag is consumed.
+  writeFileSync(bin, `#!/bin/sh\n[ -e "${flag}" ] && { ${once ? `rm -f "${flag}"; ` : ""}sleep ${secs}; }\nexec "${AWT}" "$@"\n`);
   chmodSync(bin, 0o755);
   return { bin, slow: () => writeFileSync(flag, ""), fast: () => existsSync(flag) && unlinkSync(flag) };
 }
@@ -121,8 +122,9 @@ test("C43 two turns handed in back to back keep their order: handoff, then recei
 });
 
 test("C43 a job that outlives AWT_DETACH_MS is dropped with a log line; the agent's next job still runs", async () => {
-  const s = slowAwt(30);
-  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "20000", AWT_DETACH_MS: "8000" }, WS);
+  // The first awt call of turn 1's job hangs (60 s); every later call is quick. Turn 2 is handed in at once, behind it in the same lane.
+  const s = slowAwt(60, true);
+  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "20000", AWT_DETACH_MS: "12000", AWT_RECEIPT: "0" }, WS);
   const open = await r.call("agent.open.before", openReq("agt_1"));
   const dir = open.env.AWT_DIR as string;
   const agent = agentPayload("agt_1");
@@ -131,12 +133,12 @@ test("C43 a job that outlives AWT_DETACH_MS is dropped with a log line; the agen
   s.slow();
   const [, ms] = await timed(r.callNow("agent.turn.after", { agent, turnId: "t1", outcome: completed, timeline: [] }));
   assert.ok(ms < 500, `turn.after took ${ms} ms`);
-  await r.settled();
-  assert.ok(r.logs.some((l) => l.includes("agent.turn.after exceeded 8000 ms")), r.logs.join("\n"));
-  assert.equal(r.rows(dir, "state").length, 0);
-  s.fast();
   r.said.set("agt_1", ["first", "second"]);
-  await r.call("agent.turn.before", { agent, turnId: "t2" });
-  await r.call("agent.turn.after", { agent, turnId: "t2", outcome: completed, timeline: [] });
-  assert.match(r.rows(dir, "state")[0].now, /second$/);
+  await r.callNow("agent.turn.before", { agent, turnId: "t2" });
+  await r.callNow("agent.turn.after", { agent, turnId: "t2", outcome: completed, timeline: [] });
+  await r.settled();
+  assert.ok(r.logs.some((l) => l.includes("agent.turn.after exceeded 12000 ms")), r.logs.join("\n"));
+  const st = r.rows(dir, "state");
+  assert.equal(st.length, 1, "turn 1's job was dropped and wrote nothing; turn 2's job ran after it");
+  assert.match(st[0].now, /second$/);
 });
