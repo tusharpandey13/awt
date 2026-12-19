@@ -72,6 +72,37 @@ test("C43 with a slow awt every after-hook and permission.before return at once;
   assert.ok(r.nodes().some((n) => n.key === "paseo:workspace/wks_1"));
 });
 
+test("C44 a resume burst: 16 agents' creates and turns at once with a slow awt, every hook returns in under 1.5 s; the work lands once awt is quick", async () => {
+  const s = slowAwt(3);
+  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "600", AWT_DETACH_MS: "60000" }, WS);
+  const ids = Array.from({ length: 16 }, (_, i) => `agt_${i}`);
+  const dirs = new Map<string, string>();
+  for (const id of ids.slice(0, 8)) dirs.set(id, (await r.call("agent.open.before", openReq(id))).env.AWT_DIR); // 8 known agents; the other 8 have no node yet
+  s.slow();
+  const max = new Map<string, number>();
+  const run = async (name: string, payload: unknown) => {
+    const [, ms] = await timed(r.callNow(name, payload));
+    max.set(name, Math.max(max.get(name) ?? 0, ms));
+  };
+  await Promise.all(ids.map(async (id) => {
+    const agent = agentPayload(id);
+    r.said.set(id, [`done ${id}`]);
+    await run("agent.turn.before", { agent, turnId: "t1" });
+    await Promise.all([
+      run("agent.create.after", { agent }),
+      run("agent.turn.after", { agent, turnId: "t1", outcome: completed, timeline: [] }),
+      run("agent.permission.before", { agent, request: { id: `p-${id}`, provider: "claude", name: "Bash", kind: "tool", detail: { type: "shell", command: "ls" } } }),
+      run("agent.permission.after", { agent, requestId: `p-${id}`, resolution: { behavior: "allow" } }),
+    ]);
+  }));
+  console.log("C44 max hook ms: " + [...max].map(([k, v]) => `${k}=${v}`).join(" "));
+  for (const [name, ms] of max) assert.ok(ms < 1500, `${name} took ${ms} ms in the burst`);
+  s.fast();
+  await r.settled();
+  for (const [id, dir] of dirs) assert.equal(r.rows(dir, "state").length, 1, `${id}: ${r.logs.join("\n")}`);
+  assert.equal(r.nodes().filter((n) => n.kind === "agent").length, 16);
+});
+
 test("C43 two turns handed in back to back keep their order: handoff, then receipt, turn by turn", async () => {
   const r = mk({}, WS);
   const open = await r.call("agent.open.before", openReq("agt_1"));
