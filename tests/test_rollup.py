@@ -18,7 +18,7 @@ class Rollup(test_tree.TreeBase):
         self.assertIn("now: real work in flight", sect)
         self.assertNotIn("\nnow: stand-in handoff", sect)
         self.assertRegex(sect, r"\[auto\] .*: stand-in handoff")  # one line beside it
-        self.assertEqual(sect.count("now:"), 1)
+        self.assertEqual(sect.count("\nnow:"), 1)
         only = self.mk("agent", "only-auto", task)
         self.state(only, "just the stand-in", "--scope", "auto")
         self.assertIn("now: just the stand-in", self.ok("resume", root=only).stdout)  # in full when nothing else exists
