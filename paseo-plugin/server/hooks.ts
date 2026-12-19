@@ -162,7 +162,7 @@ async function safe<T>(log: Log, what: string, fallback: T, fn: () => Promise<T>
 
 /**
  * One deadline for a whole waiting hook (`ms`, default `cfg.timeoutMs`; the hooks the daemon waits for pass `cfg.hookMs`; not per awt call). On expiry, or when the daemon cancels the hook,
- * the running awt children are killed and the request goes through unchanged.
+ * the hook's own running awt children are killed and the request goes through unchanged at once. Work shared with other hooks (the tree scan) runs on.
  */
 async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: Log, what: string, fallback: T, fn: () => Promise<T>, ms: number = cfg.timeoutMs): Promise<T> {
   const ac = new AbortController();
@@ -176,6 +176,8 @@ async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: L
       cancel();
       resolve(fallback);
     }, ms);
+    // A cancelled hook returns at once, also while it waits on work shared with other hooks (which is not killed).
+    ac.signal.addEventListener("abort", () => resolve(fallback), { once: true });
   });
   try {
     return await Promise.race([safe(log, what, fallback, () => withSignal(ac.signal, fn)), late]);

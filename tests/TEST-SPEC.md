@@ -395,7 +395,7 @@ Same style as today: seeded, one line per attack, a failure prints the seed and 
 - C37 *Slow but working awt.* Each call succeeds but the chain exceeds the deadline: `open.before` returns the request unchanged at the deadline.
 - C41 *Slow awt, long `AWT_TIMEOUT_MS`.* With `AWT_HOOK_MS` short and every awt call slower than it, `open.before` and `create.before` each return the request unchanged inside the hook deadline, not the long one.
 - C42 *Warm reopen.* Reopening an agent whose node exists spawns no awt process.
-- C38 *Cancel.* An aborted hook signal kills the running `awt` children.
+- C38 *Cancel.* An aborted hook returns its request unchanged at once (within 3 s with an `awt` that hangs 30 s), and its own running `awt` children are killed. A tree scan it shares with other hooks runs on, bounded by `AWT_TIMEOUT_MS`.
 - C39 *Env.* The harness environment reaches every `awt` child.
 - C40 *Moved node.* A node moved or broken while the daemon runs is found again.
 
