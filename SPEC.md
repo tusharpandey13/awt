@@ -179,7 +179,7 @@ Sections in this order, each with a budget in one constants table. Total at most
 | 6 | Current decisions: tag `rule` first, then newest, each cut to 120 chars | 800 |
 | 7 | One inventory line (counts of refs, no-access refs, context, docs, outbox, misc), quarantine count if nonzero, the pointer `./awt find --like "a sentence"`, `./awt list`, and one fixed `Rules:` line (declare sends, stop on a secret or an `unknown` effect, never fake `sent`/`dropped`; a reminder only, the code enforces) | 400 |
 
-Add one last line when the newest state is missing, for an agent node or a node with nothing below it to roll up (not for a project, workspace or task whose descendants have a real state): `No handoff yet. Before stopping: ./awt state --now "..." --next "..."`.
+Add one last line when the newest state is missing, and no `newest below` line was printed: `No handoff yet. Before stopping: ./awt state --now "..." --next "..."`.
 
 ## BRIEF.md
 

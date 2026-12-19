@@ -1085,7 +1085,7 @@ def children_section(kids, left):
             below = rollup(p, left, ROLL["each"])
             if below:
                 r["now"], r["state_ts"], x["auto"], x["via"] = below[1]["now"], below[1]["ts"], False, node_info(below[0])["name"]
-        tail = "%s: %s%s" % (ago(r["state_ts"]), "[auto] " if x["auto"] else "", cut(r["now"], 100)) + (" via " + one(x["via"]) if "via" in x else "") if r["state_ts"] else \
+        tail = "%s: %s%s" % (ago(r["state_ts"]), "[auto] " if x["auto"] and not r["now"].startswith("[auto]") else "", cut(r["now"], 100)) + (" via " + one(x["via"]) if "via" in x else "") if r["state_ts"] else \
             "out.md %s, %s" % (ago(r["out_ts"]), size(r["out_bytes"])) if r["out_ts"] else "no state yet"
         n = r["open_questions"] + r["attention_effects"]
         rows.append((RANK.get(r["status"], 0), -epoch(r["state_ts"]) if r["state_ts"] else 0, "%s %s [%s]%s %s" % (
@@ -1215,7 +1215,7 @@ def brief(scope=None, git_section=True):
     if D["bad"]:
         inv += "; %d quarantined rows" % D["bad"]
     o.append(fit("## More", [cut(inv, 140)] + ([] if FRAMED else [c('./awt find --like "a sentence" | ./awt list')]) + [RULES] + (["WARNING: .awt/events.jsonl is unreadable (%s); showing nothing from it" % one(D["unread"])] if D["unread"] else []), "inventory", "state"))
-    if not sts and not below and (info["kind"] == "agent" or not kids) and not FRAMED:
+    if not sts and not below and not FRAMED:
         o.append(c('No handoff yet. Before stopping: ./awt state --now "..." --next "..."\n'))
     return "".join(o)
 

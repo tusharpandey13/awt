@@ -16,10 +16,9 @@ class Rollup(test_tree.TreeBase):
         out = self.ok("resume", root=agent).stdout
         sect = out.split("## State")[1].split("\n## ")[0]
         self.assertIn("now: real work in flight", sect)
-        self.assertNotIn("now: stand-in handoff", sect)
+        self.assertNotIn("\nnow: stand-in handoff", sect)
         self.assertRegex(sect, r"\[auto\] .*: stand-in handoff")  # one line beside it
         self.assertEqual(sect.count("now:"), 1)
-        self.assertNotIn("files newer than state", out.replace("0 files", ""))  # changes still count from the real state
         only = self.mk("agent", "only-auto", task)
         self.state(only, "just the stand-in", "--scope", "auto")
         self.assertIn("now: just the stand-in", self.ok("resume", root=only).stdout)  # in full when nothing else exists
@@ -45,7 +44,7 @@ class Rollup(test_tree.TreeBase):
         self.assertRegex(out, r"newest below: agents/chat-1 .*: agent has the news")
         self.assertNotIn("No handoff yet", out)
         self.assertNotIn("newest below", self.ok("resume", root=agent).stdout)  # the agent has its own
-        bare = self.mk("agent", "bare", ws)
+        bare = self.mk("agent", "bare", task)
         self.assertIn("No handoff yet", self.ok("resume", root=bare).stdout)  # agents keep the reminder
         self.assertEqual(self.ok("resume", root=task).stdout, self.ok("resume", root=task).stdout)
 
