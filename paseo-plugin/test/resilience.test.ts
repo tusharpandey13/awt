@@ -23,19 +23,28 @@ function walk(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-test("C30 hook storm: 100 agents, each opened twice at once, no duplicates", async () => {
-  const r = mk({ AWT_TIMEOUT_MS: "120000" }, WS);
+test("C30 hook storm: 100 agents, each opened twice at once, every agent ends with exactly one node", async () => {
+  // The live deadline: under load some opens give up and pass through without AWT_DIR (degraded, allowed); create.after,
+  // which has no deadline, then makes the node. What must hold whatever the load: one node per agent, and any AWT_DIR handed
+  // out is that node.
+  const r = mk({ AWT_TIMEOUT_MS: "120000", AWT_HOOK_MS: "1200" }, WS);
   const ids = Array.from({ length: 100 }, (_, i) => `agt_${i}`);
-  const outs = await Promise.all([...ids, ...ids].map((id) => r.call("agent.open.before", openReq(id))));
+  const outs = await Promise.all(ids.map(async (id) => {
+    const two = await Promise.all([r.call("agent.open.before", openReq(id)), r.call("agent.open.before", openReq(id))]);
+    await r.call("agent.create.after", { agent: agentPayload(id) });
+    return two;
+  }));
   const nodes = r.nodes();
   const keys = nodes.map((n) => n.key);
   assert.equal(new Set(keys).size, keys.length);
   assert.equal(nodes.filter((n) => n.kind === "agent").length, 100);
   assert.equal(nodes.filter((n) => n.kind === "task").length, 1);
-  for (const id of ids) {
-    const dirs = new Set(outs.filter((o) => o.env.AWT_BY === id).map((o) => o.env.AWT_DIR));
-    assert.equal(dirs.size, 1, id);
-  }
+  const byKey = new Map(nodes.map((n) => [n.key, join(r.root, n.path)]));
+  ids.forEach((id, i) => {
+    const node = byKey.get(`paseo:agent/${id}`);
+    assert.ok(node, id);
+    for (const o of outs[i]) if (o.env.AWT_DIR) assert.equal(o.env.AWT_DIR, node, id);
+  });
 });
 
 const broken: Record<string, string> = {

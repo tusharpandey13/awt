@@ -386,7 +386,7 @@ Same style as today: seeded, one line per attack, a failure prints the seed and 
 - C23 *Moving target.* Snapshot changes between runs (agents added, archived, renamed). Second run adds the new ones, updates status only, never renames or duplicates.
 
 **plugin** (against the recorded-payload harness, so it runs everywhere)
-- C30 *Hook storm.* 100 `agent.create.*` and `agent.open.before` events at once, with duplicates: 100 nodes, no duplicates.
+- C30 *Hook storm.* 100 agents at once under the live `AWT_HOOK_MS=1200`, each opened twice (`agent.open.before`) then `agent.create.after`: every agent ends with exactly one node, no key on two nodes, one task, and any `AWT_DIR` handed out is that agent's node. How many opens get `AWT_DIR` depends on load and is not asserted.
 - C31 *Awt failing.* `awt` missing, hanging, exiting non-zero or writing garbage on stdout: every hook still returns, within the timeout, with the request unchanged (no prompt block either).
 - C32 *Malformed payloads.* Missing `workspaceId`, `parentAgentId` pointing at an unknown agent, null metadata, huge titles: no throw.
 - C33 *Replay.* Every hook delivered twice and out of order (`after` before `before`): the tree is the same as with one ordered delivery (I7).
@@ -396,7 +396,7 @@ Same style as today: seeded, one line per attack, a failure prints the seed and 
 - C37 *Slow but working awt.* Each call succeeds but the chain exceeds the deadline: `open.before` returns the request unchanged at the deadline.
 - C41 *Slow awt, long `AWT_TIMEOUT_MS`.* With `AWT_HOOK_MS` short and every awt call slower than it, `open.before` and `create.before` each return the request unchanged inside the hook deadline, not the long one.
 - C42 *Warm reopen.* Reopening an agent whose node exists spawns no awt process.
-- C38 *Cancel.* An aborted hook signal kills the running `awt` children.
+- C38 *Cancel.* An aborted hook returns its request unchanged at once (within 3 s with an `awt` that hangs 30 s), and its own running `awt` children are killed. A tree scan it shares with other hooks runs on, bounded by `AWT_TIMEOUT_MS`.
 - C39 *Env.* The harness environment reaches every `awt` child.
 - C40 *Moved node.* A node moved or broken while the daemon runs is found again.
 
