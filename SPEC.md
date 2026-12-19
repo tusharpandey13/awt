@@ -172,14 +172,14 @@ Sections in this order, each with a budget in one constants table. Total at most
 | # | Section | Budget |
 |---|---|---|
 | 1 | Goal, done-means, status | 600 |
-| 2 | Newest state in full with its age and scope; other scopes one line each | 1,200 |
+| 2 | Newest real state in full with its age and scope; other scopes one line each. A real state is any scope but `auto` (the Paseo plugin's stand-in handoff): `auto` is listed last, one line, and in full only when it is the only state. A node with no real state of its own and children adds one line `newest below: RELATIVE-PATH AGE: now` from the newest real state among its active descendants (at most 3 levels down, a `done` node hides its subtree) | 1,200 |
 | 3 | Open questions | 600 |
 | 4 | Effects needing attention: `planned` (declared; a denied detected effect is not listed), `begun`, `unknown`, with the next command | 500 |
 | 5 | Changes since the newest state, not counting scope `auto` (the Paseo plugin's stand-in handoff) unless it is the only one: files in the root newer than it (count, up to 8 paths; excluding `.awt/`, `.git/`, `scratch/`), and for each `repo` ref on this host `git log` commit subjects since then plus a dirty count. No state yet: say so. Git failure: one degraded line. | 300 |
 | 6 | Current decisions: tag `rule` first, then newest, each cut to 120 chars | 800 |
 | 7 | One inventory line (counts of refs, no-access refs, context, docs, outbox, misc), quarantine count if nonzero, the pointer `./awt find --like "a sentence"`, `./awt list`, and one fixed `Rules:` line (declare sends, stop on a secret or an `unknown` effect, never fake `sent`/`dropped`; a reminder only, the code enforces) | 400 |
 
-Add one last line when the newest state is missing: `No handoff yet. Before stopping: ./awt state --now "..." --next "..."`.
+Add one last line when the newest state is missing, and no `newest below` line was printed: `No handoff yet. Before stopping: ./awt state --now "..." --next "..."`.
 
 ## BRIEF.md
 
@@ -518,10 +518,12 @@ Every walk of a node's own files (listing, `find`, resume section 5) skips any s
   | # | Section | Budget |
   |---|---|---|
   | 8 | Lineage: one line per ancestor, outermost first: kind, name, status, goal cut to 110 chars. Over budget, the outer levels are dropped (`+N outer levels`), never the nearest | 300 |
-  | 9 | Children: one line per direct child with kind, name, status, age and the `now` of its newest state cut to 100 chars; a child with no state shows its `out.md` age and size, else `no state`. Order: `active`, then `paused`, then `done`, newest first within each. Overflow: `+N more: awt list nodes` | 500 |
+  | 9 | Children: one line per direct child with kind, name, status, age and the `now` of its newest real state cut to 100 chars; a child with no real state shows the newest real state of its active descendants (at most 3 levels down) tagged `via NAME`, else its `auto` state tagged `[auto]`, else its `out.md` age and size, else `no state`. `list nodes --json` `now` and `state_ts` follow the same real-over-`auto` rule (the key set is unchanged). Order: `active`, then `paused`, then `done`, newest first within each. Overflow: `+N more: awt list nodes` | 500 |
   | 10 | Task (agent nodes only), from the nearest `task` ancestor's log: goal and done-means 400; newest state in full, other scopes one line 600; open questions 300; attention effects 250; current non-rule decisions cut to 120 chars 250. Overflow: `+N more: awt list <section> --dir <task path>` | 1,800 |
 
   Maximum total: 4,400 with no ancestors and no children (the brief is unchanged); 5,200 otherwise; 7,000 for an agent node (5,200 + section 10). Section 6 lists the node's own current decisions first, then the `rule`-tagged current decisions of every ancestor, outermost first, each marked `[rule, KIND NAME]`. Ancestors' rules count against the section 6 budget; the overflow line then adds `inherited: awt find --up rule`. Section 5 uses the `repo` refs of the node and its ancestors, nearest first, each path once.
+
+  Roll-up is bounded: at most 60 nodes are read for the whole brief and 12 for one Children line, whatever the tree size (`ROLL` in `awt`). Nothing is written: old logs read better with no migration. The parent's `BRIEF.md` is refreshed after a write as before, so a grandparent's roll-up line is as of its own last write or session start.
 - `list nodes [--all]`: every descendant with kind, name, status, key and relative path. `--all` includes `done` nodes.
 - `list tree [--all]` (and `list tree --json`, which equals `list nodes --json`): the same, indented. Nodes with open questions or attention effects are marked.
 - `list <section> --json` and `resume --json`: machine-readable output for the same data, one JSON array or object, UTF-8. These key names are the contract the Paseo plugin and `migrate-paseo` rely on; adding a key is compatible, renaming or removing one is not.

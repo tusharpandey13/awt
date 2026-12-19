@@ -666,10 +666,45 @@ def attention(D):
     return [e for e in D["eff"].values() if e["state"] in ("begun", "unknown") or e["state"] == "planned" and e.get("origin") != "detected"]  # a detected `planned` is a call that never began (denied)
 
 
-def summarize(path, base, depth=None):
+def real_state(D):
+    """(newest state not in scope auto, True), else (newest auto state, False), else (None, False): auto is the plugin's stand-in handoff."""
+    real = [r for r in D["hist"] if r.get("scope", "main") != "auto"]
+    return (real[-1], True) if real else (D["hist"][-1], False) if D["hist"] else (None, False)
+
+
+ROLL = dict(depth=3, nodes=60, each=12)  # roll-up: levels below a node, nodes read for the whole brief, nodes read for one Children line
+
+
+def rollup(path, left, each=None):
+    """(node, state) of the newest real state among the active descendants of path, at most ROLL["depth"] levels down. left=[n] is the count
+    of nodes the whole brief may still read; each caps this call. A done node hides its subtree, as in `list nodes`."""
+    best, level, room = None, [path], min(left[0], each or left[0])
+    for _ in range(ROLL["depth"]):
+        nxt = []
+        for p in level:
+            for q in children(p):
+                if room <= 0:
+                    return best
+                room -= 1
+                left[0] -= 1
+                D = load_at(q)
+                if D["status"] == "done":
+                    continue
+                st, real = real_state(D)
+                if real and (not best or epoch(st["ts"]) > epoch(best[1]["ts"])):
+                    best = (q, st)
+                nxt.append(q)
+        level = nxt
+    return best
+
+
+def summarize(path, base, depth=None, extra=None):
+    """extra, when a dict, receives auto=True when `now` is the stand-in (no real state)."""
     D = load_at(path)
     info = node_info(path)
-    st = D["hist"][-1] if D["hist"] else None
+    st, real = real_state(D)
+    if extra is not None:
+        extra["auto"] = bool(st) and not real
     try:
         o = os.stat(os.path.join(path, "out.md"))
         out_ts, out_bytes = datetime.datetime.fromtimestamp(o.st_mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), o.st_size
@@ -1041,11 +1076,16 @@ def lineage_section(anc):
 RANK = {"active": 0, "paused": 1, "done": 2}
 
 
-def children_section(kids):
+def children_section(kids, left):
     rows = []
     for p in kids:
-        r = summarize(p, ROOT)
-        tail = "%s: %s" % (ago(r["state_ts"]), cut(r["now"], 100)) if r["state_ts"] else \
+        x = {}
+        r = summarize(p, ROOT, extra=x)
+        if not r["state_ts"] or x["auto"]:  # no real state: the newest real state below it, else the stand-in
+            below = rollup(p, left, ROLL["each"])
+            if below:
+                r["now"], r["state_ts"], x["auto"], x["via"] = below[1]["now"], below[1]["ts"], False, node_info(below[0])["name"]
+        tail = "%s: %s%s" % (ago(r["state_ts"]), "[auto] " if x["auto"] and not r["now"].startswith("[auto]") else "", cut(r["now"], 100)) + (" via " + one(x["via"]) if "via" in x else "") if r["state_ts"] else \
             "out.md %s, %s" % (ago(r["out_ts"]), size(r["out_bytes"])) if r["out_ts"] else "no state yet"
         n = r["open_questions"] + r["attention_effects"]
         rows.append((RANK.get(r["status"], 0), -epoch(r["state_ts"]) if r["state_ts"] else 0, "%s %s [%s]%s %s" % (
@@ -1055,8 +1095,8 @@ def children_section(kids):
 
 
 def state_order(D, scope=None):
-    """Current states, the requested scope first, then newest first."""
-    return sorted(reversed(list(D["states"].values())), key=lambda r: not scope or r.get("scope", "main") == scope, reverse=True)
+    """Current states, the requested scope first, then the real ones newest first, scope auto (the stand-in handoff) last."""
+    return sorted(reversed(list(D["states"].values())), key=lambda r: (not scope or r.get("scope", "main") == scope, r.get("scope", "main") != "auto"), reverse=True)
 
 
 def task_of(anc):
@@ -1115,12 +1155,21 @@ def brief(scope=None, git_section=True):
         if info["kind"] == "agent" and tp:
             o.append(task_section(tp))
     sts = state_order(D, scope)
+    left = [ROLL["nodes"]]
+    lines = []
     if sts:
         s = sts[0]
-        o.append(fit("## State", ["[%s] %s\nnow: %s\nnext: %s" % (one(s.get("scope", "main")), ago(s["ts"]), one(s["now"]), one(s["next"]))] +
-                     ["[%s] %s: %s" % (one(x.get("scope", "main")), ago(x["ts"]), cut(x["now"], 100)) for x in sts[1:]], "state", "state"))
+        lines = ["[%s] %s\nnow: %s\nnext: %s" % (one(s.get("scope", "main")), ago(s["ts"]), one(s["now"]), one(s["next"]))] + \
+                ["[%s] %s: %s" % (one(x.get("scope", "main")), ago(x["ts"]), cut(x["now"], 100)) for x in sts[1:]]
+    below = None
+    if kids and not real_state(D)[1]:  # no real state of its own: the newest one in the active nodes below
+        below = rollup(ROOT, left)
+        if below:
+            lines.append("newest below: %s %s: %s" % (one(os.path.relpath(below[0], ROOT)), ago(below[1]["ts"]), cut(below[1]["now"], 100)))
+    if lines:
+        o.append(fit("## State", lines, "state", "state"))
     if kids:
-        o.append(children_section(kids))
+        o.append(children_section(kids, left))
     if D["open_q"]:
         o.append(fit("## Open questions", ["%s: %s" % (q["id"], cut(q["text"])) for q in D["open_q"]], "questions", "questions"))
     att = attention(D)
@@ -1166,7 +1215,7 @@ def brief(scope=None, git_section=True):
     if D["bad"]:
         inv += "; %d quarantined rows" % D["bad"]
     o.append(fit("## More", [cut(inv, 140)] + ([] if FRAMED else [c('./awt find --like "a sentence" | ./awt list')]) + [RULES] + (["WARNING: .awt/events.jsonl is unreadable (%s); showing nothing from it" % one(D["unread"])] if D["unread"] else []), "inventory", "state"))
-    if not sts and not FRAMED:
+    if not sts and not below and not FRAMED:
         o.append(c('No handoff yet. Before stopping: ./awt state --now "..." --next "..."\n'))
     return "".join(o)
 

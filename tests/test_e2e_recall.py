@@ -71,6 +71,14 @@ def top(root, path):
 
 
 
+def unrolled(text):
+    """The brief gained a `newest below` roll-up line (issue 52); it also drops the `No handoff yet` reminder when it prints. Compare without both."""
+    text = re.sub(r"## State\nnewest below: .*\n", "", text)
+    text = re.sub(r"## State\\nnewest below: (?:[^\\\n]|\\[^n])*\\n", "", text)  # the same inside a JSON string
+    text = re.sub(r"^\x1b?\[?[0-9;]*m?No handoff yet\. .*\n", "", text, flags=re.M)
+    return re.sub(r"No handoff yet\. (?:[^\\\n]|\\[^n])*\\n", "", text)
+
+
 def nomodel(text):
     """`list --json` rows gained `model` (SPEC, Model tracking); v0.2.0 output equals ours without it, since the old rows read as unknown:legacy."""
     for pre in ("./", ""):
@@ -671,7 +679,8 @@ class ER20(Cli):
                 if job[1] == ("doctor",):  # v2 phase 0 changes doctor's effect and settings checks on purpose
                     self.assertEqual(b.returncode, a.returncode, job)
                 else:
-                    self.assertEqual((b.returncode, nomodel(b.stdout), b.stderr), (a.returncode, a.stdout, a.stderr), job)
+                    un = unrolled if job[1][0] == "resume" else (lambda t: t)
+                    self.assertEqual((b.returncode, un(nomodel(b.stdout)), b.stderr), (a.returncode, un(a.stdout), a.stderr), job)
                 if job[1] == ("doctor",):
                     self.assertIn("0 quarantined", b.stdout)
         # 2: solo resume, v0.2.0 vs now
