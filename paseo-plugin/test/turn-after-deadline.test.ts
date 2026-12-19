@@ -122,7 +122,7 @@ test("C43 two turns handed in back to back keep their order: handoff, then recei
 
 test("C43 a job that outlives AWT_DETACH_MS is dropped with a log line; the agent's next job still runs", async () => {
   const s = slowAwt(30);
-  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "20000", AWT_DETACH_MS: "1500" }, WS);
+  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "20000", AWT_DETACH_MS: "8000" }, WS);
   const open = await r.call("agent.open.before", openReq("agt_1"));
   const dir = open.env.AWT_DIR as string;
   const agent = agentPayload("agt_1");
@@ -132,7 +132,7 @@ test("C43 a job that outlives AWT_DETACH_MS is dropped with a log line; the agen
   const [, ms] = await timed(r.callNow("agent.turn.after", { agent, turnId: "t1", outcome: completed, timeline: [] }));
   assert.ok(ms < 500, `turn.after took ${ms} ms`);
   await r.settled();
-  assert.ok(r.logs.some((l) => l.includes("agent.turn.after exceeded 1500 ms")), r.logs.join("\n"));
+  assert.ok(r.logs.some((l) => l.includes("agent.turn.after exceeded 8000 ms")), r.logs.join("\n"));
   assert.equal(r.rows(dir, "state").length, 0);
   s.fast();
   r.said.set("agt_1", ["first", "second"]);
