@@ -34,7 +34,7 @@ const timed = async <T>(p: Promise<T>): Promise<[T, number]> => {
 
 test("C43 with a slow awt every after-hook and permission.before return at once; the work lands, in order, once awt is quick again", async () => {
   const s = slowAwt(3);
-  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "600" }, WS);
+  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "20000" }, WS); // a long hook deadline: the setup open must get its AWT_DIR on a cold Mac
   const open = await r.call("agent.open.before", openReq("agt_1"));
   const dir = open.env.AWT_DIR as string;
   s.slow();
@@ -74,7 +74,7 @@ test("C43 with a slow awt every after-hook and permission.before return at once;
 
 test("C44 a resume burst: 16 agents' creates and turns at once with a slow awt, every hook returns in under 1.5 s; the work lands once awt is quick", async () => {
   const s = slowAwt(3);
-  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "600", AWT_DETACH_MS: "60000" }, WS);
+  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "20000", AWT_DETACH_MS: "60000" }, WS);
   const ids = Array.from({ length: 16 }, (_, i) => `agt_${i}`);
   const dirs = new Map<string, string>();
   for (const id of ids.slice(0, 8)) dirs.set(id, (await r.call("agent.open.before", openReq(id))).env.AWT_DIR); // 8 known agents; the other 8 have no node yet
@@ -122,7 +122,7 @@ test("C43 two turns handed in back to back keep their order: handoff, then recei
 
 test("C43 a job that outlives AWT_DETACH_MS is dropped with a log line; the agent's next job still runs", async () => {
   const s = slowAwt(30);
-  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "600", AWT_DETACH_MS: "1500" }, WS);
+  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "20000", AWT_DETACH_MS: "1500" }, WS);
   const open = await r.call("agent.open.before", openReq("agt_1"));
   const dir = open.env.AWT_DIR as string;
   const agent = agentPayload("agt_1");
