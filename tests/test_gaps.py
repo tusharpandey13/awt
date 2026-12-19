@@ -184,6 +184,13 @@ class SmallInvariants(Base):
         self.ok("capture", "--from", "slack", "--title", "t", outside)
         self.bad("effect", "plan", "--target", "x", "--body", outside)
 
+    def test_capture_creates_a_missing_context_dir(self):
+        self.init()
+        shutil.rmtree(self.p("context"))
+        r = self.ok("capture", "--from", "slack", "--title", "no dir", input="pasted\n")
+        path = r.stdout.split()[0]
+        self.assertTrue(os.path.isfile(self.p(path)), r.stdout)
+
     def test_find_skips_binary_big_script_and_scratch(self):
         self.init()
         shutil.copy2(AWT, self.p("awt"))
