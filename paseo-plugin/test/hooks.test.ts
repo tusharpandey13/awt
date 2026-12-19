@@ -697,8 +697,11 @@ test("M4 a refused send of the brief does not lose the stand-in handoff or the n
 });
 
 test("M4 a brief that hangs ends at the deadline and the turn still ends", async () => {
-  const r = mk({ AWT_COMPACT_BRIEF: "1", AWT_TIMEOUT_MS: "6000" }, WS);
-  const open = await r.call("agent.open.before", openReq("agt_1"));
+  const r = mk({ AWT_COMPACT_BRIEF: "1" }, WS);
+  const open = await r.call("agent.open.before", openReq("agt_1")); // opens under the rig's long deadline: a loaded run cannot cut the open short
+  assert.ok(open.env?.AWT_DIR, "the open hook gave no node");
+  r.env.AWT_TIMEOUT_MS = r.env.AWT_HOOK_MS = "6000";
+  r.restart();
   r.pages.set("agt_1", { entries: work });
   r.sendMode.mode = "hang";
   const t0 = Date.now();

@@ -5,6 +5,8 @@ import type { AwtConfig } from "./config.js";
 /** The abort signal of the hook that is running. Every awt call made inside `withSignal` is killed when it aborts. */
 const current = new AsyncLocalStorage<AbortSignal>();
 export const withSignal = <T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> => current.run(signal, fn);
+/** Runs `fn` outside any hook's signal: for work several hooks share, which one hook giving up must not kill. */
+export const detached = <T>(fn: () => Promise<T>): Promise<T> => current.exit(fn);
 
 /** The model of the agent a hook is working for. Every awt call made inside `withModel` records it (`--model`). */
 const modelStore = new AsyncLocalStorage<string>();

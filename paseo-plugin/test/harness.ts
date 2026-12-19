@@ -43,6 +43,8 @@ export interface Rig {
   failRespond: { on: boolean };
   /** What the fake daemon reports as an agent's resolved model (`runtimeInfo.model`). Absent: the provider default, unknown to Paseo. Set to null: no snapshot. */
   runtime: Map<string, string | null>;
+  /** The environment the plugin was started with; edit it, then `restart()`, to change the plugin's config. */
+  env: Record<string, string | undefined>;
   call(name: string, payload: unknown): Promise<any>;
   hooks: Map<string, Handler>;
   /** A new plugin process on the same tree: empty caches. */
@@ -97,7 +99,7 @@ export function rig(extraEnv: Record<string, string | undefined> = {}, workspace
   const ctx = { paseo, signal: new AbortController().signal };
   const run = (dir: string, args: string[]) => execFileSync(AWT, ["--dir", dir, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   return {
-    tmp, root, store: join(tmp, "store"), runtime, models: runtime, idle: () => stop.idle(), projectsFile, writeProjects: (rows) => writeFileSync(projectsFile, JSON.stringify(rows)), logs, sent, said, pages, items, answered, appended, failAppend, failRespond, refetchOpts, failRefetch, sendMode, hooks,
+    env, tmp, root, store: join(tmp, "store"), runtime, models: runtime, idle: () => stop.idle(), projectsFile, writeProjects: (rows) => writeFileSync(projectsFile, JSON.stringify(rows)), logs, sent, said, pages, items, answered, appended, failAppend, failRespond, refetchOpts, failRefetch, sendMode, hooks,
     restart: () => (hooks.clear(), void start()),
     call: async (name, payload) => {
       const h = hooks.get(name);
