@@ -193,6 +193,11 @@ export class Tree {
     return this.roleRows;
   }
 
+  /** Forget the cached scan: the next lookup scans again (a write the cached scan cannot show, such as an awaited archive's `status done`, has landed). */
+  invalidate(): void {
+    this.scannedAt = 0;
+  }
+
   /** Milliseconds since the last tree scan finished (Infinity before the first). */
   scanAgeMs(): number {
     return this.scannedAt ? Date.now() - this.scannedAt : Infinity;
