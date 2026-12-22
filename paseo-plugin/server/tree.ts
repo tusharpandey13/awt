@@ -1,5 +1,7 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { awt, detached, parseJson, type AwtResult } from "./awt.js";
 import type { AwtConfig } from "./config.js";
@@ -229,6 +231,52 @@ export class Tree {
     this.keys.delete(key);
     const again = await this.find(key);
     return again && again !== node ? fn(again) : r;
+  }
+
+  /**
+   * A new agent node made WITHOUT an awt process: the same layout `awt init --kind agent` writes (a node row and a task row, `scratch/`,
+   * `.awt/claims/`, the gitignore), built in a temp directory and renamed into place like awt does. For the open hook, which has no time for
+   * a Python spawn at load. `reconcileFast` then runs the real awt over it (brief, refs). Returns null when it cannot (the caller falls back to `ensure`).
+   */
+  makeFast(parent: string, name: string, key: string, goal: string, done: string, model: string, by = "paseo-plugin"): string | null {
+    try {
+      if (!existsSync(join(parent, ".awt"))) return null;
+      const base = join(parent, "agents");
+      if (lstatSync(base, { throwIfNoEntry: false })?.isSymbolicLink()) return null;
+      mkdirSync(base, { recursive: true });
+      const tmp = join(base, `.new-${randomBytes(4).toString("hex")}`);
+      mkdirSync(tmp);
+      try {
+        mkdirSync(join(tmp, "scratch"));
+        mkdirSync(join(tmp, ".awt", "claims"), { recursive: true });
+        const host = /^[A-Za-z0-9._-]{1,64}$/.test(this.cfg.env.AWT_HOST ?? "") ? (this.cfg.env.AWT_HOST as string) : hostname();
+        const ms = new Date().toISOString().slice(0, 23); // microsecond ts as awt writes it: 6 fractional digits, the second row one microsecond later
+        const row = (n: number, type: string, f: Record<string, string>) => JSON.stringify({ v: 2, ts: `${ms}${String(n).padStart(3, "0")}Z`, type, host, by, model, ...f });
+        writeFileSync(join(tmp, ".awt", "events.jsonl"), `${row(0, "node", { kind: "agent", name, key })}\n${row(1, "task", { goal, done_means: done })}\n`);
+        writeFileSync(join(tmp, ".gitignore"), "scratch/\n.awt/claims/\n.awt/runs/\nBRIEF.md\n.awt/*.tmp\n");
+        const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 50).replace(/-+$/, "") || "node";
+        for (let n = 1; n < 1000; n++) {
+          const final = join(base, n === 1 ? slug : `${slug}-${n}`);
+          try {
+            renameSync(tmp, final);
+            this.keys.set(key, join(parent, "agents", n === 1 ? slug : `${slug}-${n}`));
+            this.remember([[key, this.keys.get(key) as string]]);
+            return this.keys.get(key) as string;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === "ENOTEMPTY" || code === "EEXIST" || code === "ENOTDIR" || existsSync(final)) continue;
+            throw error;
+          }
+        }
+        throw new Error("no free slot");
+      } catch (error) {
+        rmSync(tmp, { recursive: true, force: true });
+        throw error;
+      }
+    } catch (error) {
+      this.log(`awt plugin: fast node for ${key} failed (${error instanceof Error ? error.message : String(error)}); using awt`);
+      return null;
+    }
   }
 
   async ensureRefs(node: string, refs: { target: string; title: string; why?: string; noAccess?: boolean }[]): Promise<void> {

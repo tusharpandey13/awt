@@ -412,6 +412,31 @@ test("R6-1 a replacement opened while a FAST archive is in flight (status write 
   assert.equal(r.rows(first, "status").at(-1).status, "active");
 });
 
+test("R7-1 a new plain agent opens WITH AWT_DIR inside the hook budget while every awt call takes 3 s, and awt reconciles the node afterwards", { timeout: 90000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "awtslow-"));
+  const flag = join(dir, "slow");
+  const bin = join(dir, "awt");
+  writeFileSync(bin, `#!/bin/sh\nif [ -e '${flag}' ]; then sleep 3; fi\nexec '${AWT}' "$@"\n`);
+  chmodSync(bin, 0o755);
+  const r = mk({ AWT_BIN: bin, AWT_HOOK_MS: "1200", AWT_TIMEOUT_MS: "20000" }, WS);
+  await r.callNow("agent.open.before", openReq("plain_1", { labels: {}, workspaceId: "wks_1" })); // the first agent of the workspace places it (slow path, awt fast)
+  await r.settled();
+  writeFileSync(flag, "");
+  const t0 = Date.now();
+  const res = await r.callNow("agent.open.before", openReq("plain_2", { labels: {}, workspaceId: "wks_1" }));
+  const took = Date.now() - t0;
+  const node = res.env.AWT_DIR as string;
+  assert.ok(node, `AWT_DIR is in the answer: ${JSON.stringify(r.logs)}`);
+  assert.ok(took < 1200, `the hook answered in ${took} ms`);
+  assert.ok(existsSync(join(node, ".awt", "events.jsonl")) && existsSync(join(node, "scratch")), "the node is on disk at once");
+  await r.settled(60000);
+  rmSync(flag);
+  assert.equal(agentNodes(r).filter((n: any) => n.key === "paseo:agent/plain_2").length, 1, "one node for plain_2");
+  assert.equal(agentNodes(r).length, 2);
+  assert.match(r.awt(node, "resume"), /plain_2|agent-plain2/, "awt reads the node the plugin made");
+  assert.ok(r.rows(node, "ref").some((x: any) => x.target === "paseo:agent/plain_2"), "the ref is written by the reconcile");
+});
+
 test("R5-4 a worker reopened after a restart is not treated as a seat when the scan fails", { timeout: 30000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "awtscan-"));
   const flag = join(dir, "fail-scan");

@@ -589,6 +589,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
 
   /** Whether each agent seen at open is a seat (the archive hook's payload may carry no labels). */
   const seatKind = new Map<string, boolean>();
+  /** Workspace id -> the node plain agents of that workspace go under (set by the slow path; the open hook's fast path reads it). */
+  const fastParent = new Map<string, string>();
   const makeAgentNode = async (agent: AgentInfo, ctx?: PluginHookContext): Promise<string> => {
     const key = `paseo:agent/${agent.id}`;
     if (agent.labels) seatKind.set(agent.id, !!seatRole(agent.labels));
@@ -601,6 +603,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     const parentId = parentOf(agent);
     let parent: string | null = parentId ? await tree.find(`paseo:agent/${parentId}`) : null;
     parent ??= await taskFor(ws.node, ws.part);
+    if (agent.workspaceId && !parentId) fastParent.set(agent.workspaceId, parent); // where the open hook's fast path puts the next plain agent of this workspace
     const title = (agent.title ?? "").trim() || `agent-${short(agent.id)}`;
     const role = seatRole(agent.labels); // a bare ens.role (backend, worker) is not a seat: its node is made as before
     const node = await tree.ensure(parent, "agent", title, key, { goal: title, done: "agent work recorded", fallback: `agent-${short(agent.id)}`, ...(role ? { role } : {}), ...(role && parentId ? { parent: `paseo:agent/${parentId}` } : {}) });
@@ -716,6 +719,31 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     const body = async () => {
       // The node lookup (cached after the first, so no awt call on a reopen) and the snapshot read run side by side. A session that is
       // still being created has no snapshot to read; reopening one does, for at most OPEN_REFRESH_MS.
+      // Fast path: a brand-new plain agent in a workspace this plugin already placed an agent in gets its node made in-process (no awt spawn,
+      // no tree scan), so AWT_DIR is in the answer however loaded the host is. awt runs over it in the background (brief, refs).
+      const fastUnder = request.reason === "create" && request.workspaceId && !labelled && !seatRole(request.labels) && !tree.known(key) ? fastParent.get(request.workspaceId) : undefined;
+      if (fastUnder) {
+        const model = await models.of({ id: request.agentId, provider: request.provider, cwd: request.cwd, title: request.title }, ctx, false, OPEN_REFRESH_MS);
+        modelNow = model;
+        const name = `agent-${short(request.agentId)}`;
+        const node = tree.makeFast(fastUnder, name, key, name, "agent work recorded", model);
+        if (node) {
+          const title = (request.title ?? "").trim() || name;
+          const mine: Promise<string> = detached(async () => {
+            await withModel(model, async () => {
+              await awt(cfg, fastUnder, ["init", "--kind", "agent", "--name", name, "--key", key, "--goal", name, "--done", "agent work recorded"]);
+              await tree.ensureRefs(node, [{ target: key, title, why: request.provider }]);
+            });
+            return node;
+          }).finally(() => {
+            if (creating.get(request.agentId) === mine) creating.delete(request.agentId);
+          });
+          creating.set(request.agentId, mine);
+          mine.catch(() => {});
+          withDir.add(request.agentId);
+          return { ...request, env: envFor(node, model), tools: toolsFor() };
+        }
+      }
       const [model, found] = await Promise.all([
         models.of({ id: request.agentId, provider: request.provider, cwd: request.cwd, title: request.title }, ctx, request.reason !== "create", OPEN_REFRESH_MS),
         tree.find(key).catch(() => null),
