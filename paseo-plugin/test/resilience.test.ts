@@ -176,6 +176,8 @@ test("C36 a key carried by two nodes, at two depths, is an error: logged, agent 
   dup(r, "paseo:agent/agt_5", "paseo:task/wks_1/main"); // a direct child of the task
   assert.equal(r.nodes().filter((n) => n.key === "paseo:agent/agt_5").length, 3);
   r.restart();
+  // The plugin's start-up scan finds the duplicate; an open that comes before it ends serves the saved hint (it never waits on a scan).
+  for (let i = 0; i < 400 && !r.logs.some((l) => l.includes("more than one node")); i++) await new Promise((x) => setTimeout(x, 100));
   const req = openReq("agt_5");
   assert.deepEqual(await r.call("agent.open.before", req), req.request);
   assert.ok(r.logs.some((l) => l.includes("paseo:agent/agt_5")), r.logs.join("\n"));

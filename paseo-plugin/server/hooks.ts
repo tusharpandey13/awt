@@ -98,6 +98,25 @@ type Log = (message: string) => void;
 /** Paseo records a subagent's parent only as this label in 0.15.4; `parentAgentId` is absent there. */
 const PARENT_LABEL = "paseo.parent-agent-id";
 /** The seat's role (ens), and the optional id of the agent a new one replaces. */
+/** True when the node's newest status row is the plugin's done or paused and no agent ref came after it (a takeover writes its ref first). Reads the node's own rows; no process. */
+function diskGone(node: string): boolean {
+  try {
+    let status: { status?: string; by?: string } | null = null;
+    let refAfter = false;
+    for (const line of readFileSync(join(node, ".awt", "events.jsonl"), "utf8").split("\n")) {
+      if (!line.startsWith("{")) continue;
+      const r = JSON.parse(line) as { type?: string; status?: string; by?: string; target?: string };
+      if (r.type === "status") (status = r, (refAfter = false));
+      else if (r.type === "ref" && typeof r.target === "string" && r.target.startsWith("paseo:agent/")) refAfter = true;
+    }
+    return !!status && (status.status === "done" || status.status === "paused") && status.by === "paseo-plugin" && !refAfter;
+  } catch {
+    return false;
+  }
+}
+
+/** Sent into the chat when an agent was opened without AWT_DIR and its node is ready: the path to export for awt commands. */
+const DIR_NOTE = "awt: your shell had no AWT_DIR when this session opened. Your awt node is ready; run `export AWT_DIR=<path>` (or pass --dir <path>) for awt commands. awt_resume and awt_find already work. Path:";
 const ROLE_LABEL = "ens.role";
 const REPLACES_LABEL = "ens.replaces";
 /** Enrolment (`ens.state=awt`) and the seat lineage label: both are needed for a seat (SPEC 4.1, 11.4). */
@@ -278,12 +297,15 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   const models = modelTracker();
   const asked = new Map<string, DetectEvent>(); // permission requests awt recorded, until they are answered
   const tree = new Tree(cfg, log);
+  void tree.warm(); // root and tree scan at plugin start, so the first open does not pay for them
   if (cfg.receiptBad) log(`awt plugin: AWT_RECEIPT=${env.AWT_RECEIPT} is not 0, off, changes, all or on; showing receipts`);
   const turnStart = new Map<string, number>();
   const pipe = new Pipe(cfg, log);
   const answeredByPlugin = new Set<string>();
   /** Tool call ids already sent to `awt ingest --event`, per agent (the last 500). awt ignores a repeat anyway; this saves the process. */
   const calls = new Map<string, Set<string>>();
+  /** Agents whose last open.before answer carried no AWT_DIR. At the end of their next turn they are told the node's path. */
+  const noDir = new Set<string>();
   /** Agents whose last open.before gave them an AWT_DIR. Only these are nudged. */
   const withDir = new Set<string>();
   /** When each agent was last nudged. It is nudged again only after it has recorded state since. */
@@ -580,6 +602,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       return null;
     }
     tree.alias(key, held.abs);
+    tree.setSeat(held.abs, { role, holder: agent.id });
     for (const args of [["status", "active"], ["note", `replaced onto this node by agent ${agent.id} (role ${held.role}; before: ${holderId(held) ?? "unknown"})`]]) {
       const r = await awt(cfg, held.abs, args, args[0] === "status" ? agent.id : "paseo-plugin");
       if (r.code !== 0) log(`awt plugin: takeover of ${held.abs}: awt ${args[0]} failed (${r.stderr.trim().slice(0, 160)})`);
@@ -587,10 +610,55 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     return held.abs;
   };
 
+  /**
+   * The open hook's own adoptByRole: the node comes from the plugin's role index (`tree.seatEntries`), with no scan and no awt process. The
+   * same exclusive claim as the slow takeover decides who gets the node. The refs and the status are written by awt afterwards (`creating`).
+   * Null when the index cannot settle it (unknown node, live holder, claim taken): the slow path then decides.
+   */
+  const fastAdopt = (agent: { id: string; labels?: Readonly<Record<string, string>> | null }, key: string, model: string): string | null => {
+    const role = seatRole(agent.labels);
+    if (!role) return null;
+    const replaces = agent.labels?.[REPLACES_LABEL]?.trim();
+    const free = tree.seatEntries().filter(([node, e]) => e.role === role && existsSync(join(node, ".awt")));
+    // Gone, as the disk shows it: the archive's status is the newest row, no later takeover ref (a cut-short takeover), or the archive is still in flight here.
+    const goneOnDisk = (node: string, holder: string): boolean => archiving.has(holder) || diskGone(node);
+    const goneNodes = free.filter(([n, e]) => e.gone !== undefined && goneOnDisk(n, e.holder));
+    // Several nodes of one role are free: which one has the newest state is for the scan to say (slow path).
+    const pick = replaces
+      ? free.find(([n, e]) => e.holder === replaces && (failed.has(replaces) || goneNodes.some(([g]) => g === n)))
+      : goneNodes.length === 1 ? goneNodes[0] : undefined;
+    if (!pick) return null;
+    const [node, entry] = pick;
+    const claim = join(node, ".awt", "claims", `takeover-${sha(entry.holder)}`);
+    try {
+      mkdirSync(dirname(claim), { recursive: true });
+      mkdirSync(claim);
+      writeFileSync(join(claim, "by"), agent.id);
+    } catch {
+      return null;
+    }
+    tree.alias(key, node);
+    tree.setSeat(node, { role, holder: agent.id });
+    const mine: Promise<string> = detached(async () => {
+      await withModel(model, async () => {
+        const ref = await awt(cfg, node, ["ref", key, "--title", cut(`${role} (replacement)`, 120)]);
+        if (ref.code !== 0) log(`awt plugin: takeover of a node by ${agent.id}: the ref failed (${ref.stderr.trim().slice(0, 160)})`);
+        for (const args of [["status", "active"], ["note", `replaced onto this node by agent ${agent.id} (role ${role}; before: ${entry.holder})`]]) {
+          const r = await awt(cfg, node, args, args[0] === "status" ? agent.id : "paseo-plugin");
+          if (r.code !== 0) log(`awt plugin: takeover of a node: awt ${args[0]} failed (${r.stderr.trim().slice(0, 160)})`);
+        }
+      });
+      return node;
+    }).finally(() => {
+      if (creating.get(agent.id) === mine) creating.delete(agent.id);
+    });
+    creating.set(agent.id, mine);
+    mine.catch(() => {});
+    return node;
+  };
+
   /** Whether each agent seen at open is a seat (the archive hook's payload may carry no labels). */
   const seatKind = new Map<string, boolean>();
-  /** Workspace id -> the node plain agents of that workspace go under (set by the slow path; the open hook's fast path reads it). */
-  const fastParent = new Map<string, string>();
   const makeAgentNode = async (agent: AgentInfo, ctx?: PluginHookContext): Promise<string> => {
     const key = `paseo:agent/${agent.id}`;
     if (agent.labels) seatKind.set(agent.id, !!seatRole(agent.labels));
@@ -603,11 +671,12 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     const parentId = parentOf(agent);
     let parent: string | null = parentId ? await tree.find(`paseo:agent/${parentId}`) : null;
     parent ??= await taskFor(ws.node, ws.part);
-    if (agent.workspaceId && !parentId) fastParent.set(agent.workspaceId, parent); // where the open hook's fast path puts the next plain agent of this workspace
+    if (agent.workspaceId && !parentId) tree.setPlace(agent.workspaceId, parent, ws.node); // where the open hook's fast path puts the next plain agent of this workspace
     const title = (agent.title ?? "").trim() || `agent-${short(agent.id)}`;
     const role = seatRole(agent.labels); // a bare ens.role (backend, worker) is not a seat: its node is made as before
     const node = await tree.ensure(parent, "agent", title, key, { goal: title, done: "agent work recorded", fallback: `agent-${short(agent.id)}`, ...(role ? { role } : {}), ...(role && parentId ? { parent: `paseo:agent/${parentId}` } : {}) });
     await tree.ensureRefs(node, [{ target: key, title, why: agent.provider }]);
+    if (role) tree.setSeat(node, { role, holder: agent.id });
     return node;
   };
 
@@ -682,7 +751,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     defer(`workspace:${workspace.id}`, "workspace.create.after", ctx, (live) => safe(log, "workspace.create.after", undefined, async () => {
       const p = await sdkProject(live, workspace.projectId);
       const node = await createWorkspace(await tree.root(), workspace.id, workspace.name, workspace.cwd, workspace.projectId, p.name, p.rootPath);
-      await taskFor(node, workspace.id);
+      const task = await taskFor(node, workspace.id);
+      tree.setPlace(workspace.id, task, node);
     }));
   }));
 
@@ -709,10 +779,19 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     const toolsFor = () => [...request.tools.filter((t) => t.name !== "awt_resume" && t.name !== "awt_find"), awtResume, awtFind];
     // #73: out of time, the agent still gets AWT_BY, AWT_MODEL, the node's path when it exists by now, and the awt tools (which find the node
     // when they run). The node is finished in the background (agentNode is not tied to this hook), so it exists for the first awt call.
+    const t0 = Date.now();
+    const steps: string[] = [];
+    let lastMark = t0;
+    /** Step names and milliseconds only: where the time of this open went. */
+    const mark = (name: string): void => {
+      const now = Date.now();
+      steps.push(`${name} ${now - lastMark}ms`);
+      lastMark = now;
+    };
     const late = () => {
       const node = tree.known(key);
       if (!node) lateNoDir = true;
-      log(`awt plugin: agent.open.before ${request.agentId} timed out; ${node ? "node known" : "node not known yet, no AWT_DIR"}`);
+      log(`awt plugin: agent.open.before ${request.agentId} timed out; ${node ? "node known" : "node not known yet, no AWT_DIR"}; steps after ${Date.now() - t0} ms: ${steps.join(", ") || "none finished"}`);
       return { ...request, env: envFor(node, modelNow), tools: toolsFor() };
     };
     // The work starts at once and is registered, so an awt tool called after a timeout waits for it (it is not killed by the hook's deadline).
@@ -721,19 +800,41 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       // still being created has no snapshot to read; reopening one does, for at most OPEN_REFRESH_MS.
       // Fast path: a brand-new plain agent in a workspace this plugin already placed an agent in gets its node made in-process (no awt spawn,
       // no tree scan), so AWT_DIR is in the answer however loaded the host is. awt runs over it in the background (brief, refs).
-      const fastUnder = request.reason === "create" && request.workspaceId && !labelled && !seatRole(request.labels) && !tree.seen(key) ? fastParent.get(request.workspaceId) : undefined;
-      if (fastUnder) {
-        const model = await models.of({ id: request.agentId, provider: request.provider, cwd: request.cwd, title: request.title }, ctx, false, OPEN_REFRESH_MS);
+      const agentInfo = { id: request.agentId, provider: request.provider, cwd: request.cwd, title: request.title };
+      // A known node (this process's cache, or the path an earlier run saved) needs no lookup at all: no root init, no tree scan.
+      const known = tree.known(key);
+      mark("known");
+      if (known) {
+        modelNow = await models.of(agentInfo, ctx, request.reason !== "create", OPEN_REFRESH_MS);
+        mark("model");
+        withDir.add(request.agentId);
+        return { ...request, env: envFor(known, modelNow), tools: toolsFor() };
+      }
+      const role = seatRole(request.labels);
+      const under = request.workspaceId ? (labelled ? tree.known(`paseo:agent/${labelled}`) : null) ?? tree.place(request.workspaceId) : undefined;
+      if (request.reason === "create" && !tree.seen(key) && (under || role)) {
+        const model = await models.of(agentInfo, ctx, false, OPEN_REFRESH_MS);
         modelNow = model;
+        mark("model");
+        const adopted = fastAdopt({ id: request.agentId, labels: request.labels }, key, model);
+        mark("adopt");
+        if (adopted) {
+          withDir.add(request.agentId);
+          return { ...request, env: envFor(adopted, model), tools: toolsFor() };
+        }
         const fallback = `agent-${short(request.agentId)}`;
         const title = (request.title ?? "").trim() || fallback;
         const named = cut(clean(title) || fallback, 60);
         const name = SECRET_RX.some((rx) => rx.test(named)) ? fallback : named; // awt would refuse such a name and use the fallback
-        const node = tree.makeFast(fastUnder, name, key, name, "agent work recorded", model);
-        if (node) {
+        const parentKey = labelled ? `paseo:agent/${labelled}` : undefined;
+        const node = under && (!role || (!request.labels?.[REPLACES_LABEL]?.trim() && !tree.seatEntries().some(([n, e]) => e.role === role && e.gone !== undefined && existsSync(join(n, ".awt")))))
+          ? tree.makeFast(under, name, key, name, "agent work recorded", model, "paseo-plugin", { ...(role ? { role } : {}), ...(role && parentKey ? { parent: parentKey } : {}) })
+          : null;
+        mark("make");
+        if (node && under) {
           const mine: Promise<string> = detached(async () => {
             await withModel(model, async () => {
-              await awt(cfg, fastUnder, ["init", "--kind", "agent", "--name", name, "--key", key, "--goal", name, "--done", "agent work recorded"]);
+              await awt(cfg, under, ["init", "--kind", "agent", "--name", name, "--key", key, "--goal", name, "--done", "agent work recorded", ...(role ? ["--role", role] : []), ...(role && parentKey ? ["--parent", parentKey] : [])]);
               await tree.ensureRefs(node, [{ target: key, title, why: request.provider }]);
             });
             return node;
@@ -742,14 +843,16 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
           });
           creating.set(request.agentId, mine);
           mine.catch(() => {});
+          if (role) tree.setSeat(node, { role, holder: request.agentId });
           withDir.add(request.agentId);
           return { ...request, env: envFor(node, model), tools: toolsFor() };
         }
       }
       const [model, found] = await Promise.all([
-        models.of({ id: request.agentId, provider: request.provider, cwd: request.cwd, title: request.title }, ctx, request.reason !== "create", OPEN_REFRESH_MS),
+        models.of(agentInfo, ctx, request.reason !== "create", OPEN_REFRESH_MS),
         tree.find(key).catch(() => null),
       ]);
+      mark("lookup");
       modelNow = model;
       const node = found ?? (await withModel(model, () => agentNode({ id: request.agentId, workspaceId: request.workspaceId, cwd: request.cwd, title: request.title, provider: request.provider, labels: request.labels }, ctx)));
       if (!lateNoDir) withDir.add(request.agentId);
@@ -759,7 +862,13 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     const done = work.then(() => {}, () => {});
     opening.set(request.agentId, done);
     void done.then(() => opening.get(request.agentId) === done && opening.delete(request.agentId));
-    return within(cfg, ctx.signal, log, `agent.open.before ${request.agentId}`, request, () => work, cfg.hookMs, late);
+    const answer = await within(cfg, ctx.signal, log, `agent.open.before ${request.agentId}`, request, () => work, cfg.hookMs, late);
+    mark("end");
+    if (Date.now() - t0 > cfg.hookMs / 2) log(`awt plugin: agent.open.before took ${Date.now() - t0} ms; steps: ${steps.join(", ")}`);
+    // Backstop: an answer without AWT_DIR (timed out, failed, cancelled) is made good at the agent's next turn end (see agent.turn.after).
+    if (answer.env?.AWT_DIR) noDir.delete(request.agentId);
+    else noDir.add(request.agentId);
+    return answer;
   }));
 
   add(server.addHook("agent.create.after", async ({ agent }, ctx) => {
@@ -802,6 +911,16 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       pipe.add(ev, true);
     }
     let lastMain = 0;
+    // Backstop (c): this agent opened without AWT_DIR. Its node is looked up now (the creation went on in the background) and its path is sent into the chat.
+    await safe(log, "agent.turn.after dir", undefined, async () => {
+      if (!noDir.has(agent.id)) return;
+      await settledOpen(agent.id);
+      const node = await tree.find(`paseo:agent/${agent.id}`);
+      if (!node) return;
+      noDir.delete(agent.id);
+      withDir.add(agent.id);
+      await ctx.paseo.agents.ref(agent.id).send(`${DIR_NOTE} ${node}`);
+    });
     await safe(log, "agent.turn.after", undefined, () => withModel(model, async () => {
       if (outcome.kind !== "completed" || parentOf(agent) || !(await tracked(agent.id))) return;
       const ref = ctx.paseo.agents.ref(agent.id);
@@ -872,6 +991,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   }));
 
   add(server.addHook("agent.archive.after", async ({ agent }, ctx) => {
+    tree.markGone(agent.id); // synchronous: a seat that replaces this one can take the node at once (see fastAdopt)
     const job = defer(`agent:${agent.id}`, "agent.archive.after", ctx, async (live) => {
       const model = await models.of(agent, live);
       await safe(log, "agent.archive.after", undefined, () => withModel(model, async () => {

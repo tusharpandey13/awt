@@ -36,6 +36,12 @@ export const cut = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n -
 /** The patterns awt refuses in a node name (its secret scan), so a title that matches one gets the neutral name, as awt's own fallback does. */
 export const SECRET_RX = [/AKIA[0-9A-Z]{16}/, /gh[pousr]_[A-Za-z0-9]{36,}/, /github_pat_[A-Za-z0-9_]{20,}/, /xox[abprs]-[A-Za-z0-9-]{10,}/, /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/];
 
+export interface SeatEntry {
+  role: string;
+  holder: string;
+  gone?: number;
+}
+
 export class Tree {
   /** True when this key was ever placed on a node (this process or an earlier run), even if the node has since moved: such an agent is looked up, never made again. */
   seen(key: string): boolean {
@@ -50,11 +56,91 @@ export class Tree {
   /** Agent key -> node path from the last run (AWT_NODES_FILE). A hint for `known()` only: `find` still checks the tree, so a duplicate or a moved node is never trusted. */
   private persisted = new Map<string, string>();
 
+  /** Workspace id -> the node plain agents of that workspace go under (survives a restart: the first open after one needs no lookup). */
+  private places = new Map<string, { task: string; ws: string; ptr: string | null }>();
+  /** Role nodes the plugin knows: node path -> role, the agent that holds it now, and when it was archived (ms; absent while the holder lives). A seat respawn resolves from here, with no scan. */
+  private seats = new Map<string, SeatEntry>();
+
   constructor(readonly cfg: AwtConfig, private readonly log: (message: string) => void = () => {}) {
+    const load = (file: string): [string, unknown][] => {
+      try {
+        return Object.entries(JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>);
+      } catch {
+        return []; // none yet, or unreadable: a hint only
+      }
+    };
+    for (const [k, v] of load(cfg.nodesFile)) if (typeof v === "string") this.persisted.set(k, v);
+    for (const [k, v] of load(`${cfg.nodesFile}.places.json`)) {
+      const p = v as { task?: unknown; ws?: unknown; ptr?: unknown } | null;
+      if (p && typeof p.task === "string" && typeof p.ws === "string") this.places.set(k, { task: p.task, ws: p.ws, ptr: typeof p.ptr === "string" ? p.ptr : null });
+    }
+    for (const [k, v] of load(`${cfg.nodesFile}.seats.json`)) {
+      const e = v as Partial<SeatEntry> | null;
+      if (e && typeof e.role === "string" && typeof e.holder === "string") this.seats.set(k, { role: e.role, holder: e.holder, ...(typeof e.gone === "number" ? { gone: e.gone } : {}) });
+    }
+  }
+
+  private save(file: string, data: unknown): void {
     try {
-      for (const [k, v] of Object.entries(JSON.parse(readFileSync(cfg.nodesFile, "utf8")) as Record<string, unknown>)) if (typeof v === "string") this.persisted.set(k, v);
+      const tmp = `${file}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(data));
+      renameSync(tmp, file);
+    } catch (error) {
+      this.log(`awt plugin: could not save ${file}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** The `current-task` pointer of a workspace node, read from its own rows (no awt process); null when it has none. */
+  private pointer(workspaceNode: string): string | null {
+    try {
+      let now: string | null = null;
+      for (const line of readFileSync(join(workspaceNode, ".awt", "events.jsonl"), "utf8").split("\n")) {
+        if (!line.includes('"current-task"')) continue;
+        const r = JSON.parse(line) as { type?: string; scope?: string; now?: string };
+        if (r.type === "state" && r.scope === "current-task") now = r.now?.trim() || null;
+      }
+      return now;
     } catch {
-      /* none yet, or unreadable: a hint only */
+      return null;
+    }
+  }
+
+  /** The node plain agents of this workspace go under, when it is still where the last placement put it: the task exists and the workspace's current-task pointer has not moved since. */
+  place(workspaceId: string): string | undefined {
+    const p = this.places.get(workspaceId);
+    if (!p || !existsSync(join(p.task, ".awt")) || this.pointer(p.ws) !== p.ptr) return undefined;
+    return p.task;
+  }
+
+  setPlace(workspaceId: string, task: string, workspaceNode: string): void {
+    const ptr = this.pointer(workspaceNode);
+    const old = this.places.get(workspaceId);
+    if (old && old.task === task && old.ws === workspaceNode && old.ptr === ptr) return;
+    this.places.set(workspaceId, { task, ws: workspaceNode, ptr });
+    this.save(`${this.cfg.nodesFile}.places.json`, Object.fromEntries(this.places));
+  }
+
+  seatEntries(): [string, SeatEntry][] {
+    return [...this.seats];
+  }
+
+  setSeat(node: string, entry: SeatEntry): void {
+    this.seats.set(node, entry);
+    this.save(`${this.cfg.nodesFile}.seats.json`, Object.fromEntries(this.seats));
+  }
+
+  /** The agent was archived: if it holds a role node, that node is free for a replacement. */
+  markGone(agentId: string): void {
+    for (const [node, e] of this.seats) if (e.holder === agentId && e.gone === undefined) return this.setSeat(node, { ...e, gone: Date.now() });
+  }
+
+  /** Warm the lookup at plugin start so the first open does not pay for it. Never rejects. */
+  async warm(): Promise<void> {
+    try {
+      await this.root();
+      await this.scan();
+    } catch {
+      /* the first open does it */
     }
   }
 
@@ -74,6 +160,8 @@ export class Tree {
   /** Creates the root once per process. Idempotent on disk. */
   root(): Promise<string> {
     this.rootReady ??= (async () => {
+      // A root that is already there needs no `awt init` (a process spawn): the hot path of the first open after a restart.
+      if (existsSync(join(this.cfg.root, ".awt", "events.jsonl"))) return this.cfg.root;
       await mkdir(this.cfg.root, { recursive: true });
       const r = await awt(this.cfg, this.cfg.root, ["init", "--kind", "root"]);
       if (r.code !== 0 || r.stdout.trim().split(/\s+/)[0] !== "init") {
@@ -127,7 +215,11 @@ export class Tree {
   /** The node for `key` when it is already known, without any lookup: this process's cache, else the path saved by an earlier run if it is still on disk. */
   known(key: string): string | null {
     const saved = this.persisted.get(key);
-    return this.cached(key) ?? (saved && !this.duplicated.has(key) && existsSync(join(saved, ".awt")) ? saved : null);
+    const hit = this.cached(key);
+    if (hit) return hit;
+    if (!saved || this.duplicated.has(key) || !existsSync(join(saved, ".awt"))) return null;
+    this.keys.set(key, saved); // later lookups of this key (the archive, awt_resume) find it without a scan
+    return saved;
   }
 
   /** Finds a node by key anywhere in the tree. A key carried by more than one node is an error: logged, and null. */
@@ -178,6 +270,19 @@ export class Tree {
     // the node (`holders`; a ref any other writer made does not count, so no agent can be steered onto a node by a ref it did not get from us).
     this.roleRows = rows.filter((x) => x.role).map((x) => ({ ...x, abs: join(root, x.path), holders: Array.isArray(x.holders) ? x.holders.filter((h) => typeof h === "string") : [] }));
     for (const n of this.roleRows) for (const h of n.holders) if (h.startsWith("paseo:agent/") && !seen.has(h)) seen.set(h, n.abs);
+    if (this.scanOk) {
+      // Role nodes the index does not know yet (made before it existed, or by another instance) are added from disk; known ones stay as they are.
+      let added = false;
+      for (const n of this.roleRows) {
+        if (this.seats.has(n.abs) || !n.role) continue;
+        const holder = (n.holder ?? n.key)?.replace(/^paseo:agent\//, "");
+        if (!holder) continue;
+        const closed = (n.status === "done" || n.status === "paused") && n.status_by === "paseo-plugin";
+        this.seats.set(n.abs, { role: n.role, holder, ...(closed ? { gone: Date.parse(n.status_ts ?? "") || Date.now() } : {}) });
+        added = true;
+      }
+      if (added) this.save(`${this.cfg.nodesFile}.seats.json`, Object.fromEntries(this.seats));
+    }
     this.scannedAt = Date.now();
     for (const k of dups) if (!this.duplicated.has(k)) this.log(`awt plugin: key ${k} is carried by more than one node; ignoring it`);
     this.duplicated = dups;
@@ -246,7 +351,7 @@ export class Tree {
    * `.awt/claims/`, the gitignore), built in a temp directory and renamed into place like awt does. For the open hook, which has no time for
    * a Python spawn at load. `reconcileFast` then runs the real awt over it (brief, refs). Returns null when it cannot (the caller falls back to `ensure`).
    */
-  makeFast(parent: string, name: string, key: string, goal: string, done: string, model: string, by = "paseo-plugin"): string | null {
+  makeFast(parent: string, name: string, key: string, goal: string, done: string, model: string, by = "paseo-plugin", extra: { role?: string; parent?: string } = {}): string | null {
     try {
       if (!existsSync(join(parent, ".awt"))) return null;
       const base = join(parent, "agents");
@@ -260,7 +365,7 @@ export class Tree {
         const host = /^[A-Za-z0-9._-]{1,64}$/.test(this.cfg.env.AWT_HOST ?? "") ? (this.cfg.env.AWT_HOST as string) : hostname();
         const ms = new Date().toISOString().slice(0, 23); // microsecond ts as awt writes it: 6 fractional digits, the second row one microsecond later
         const row = (n: number, type: string, f: Record<string, string>) => JSON.stringify({ v: 2, ts: `${ms}${String(n).padStart(3, "0")}Z`, type, host, by, model, ...f });
-        writeFileSync(join(tmp, ".awt", "events.jsonl"), `${row(0, "node", { kind: "agent", name, key })}\n${row(1, "task", { goal, done_means: done })}\n`);
+        writeFileSync(join(tmp, ".awt", "events.jsonl"), `${row(0, "node", { kind: "agent", name, key, ...(extra.role ? { role: extra.role } : {}), ...(extra.parent ? { parent: extra.parent } : {}) })}\n${row(1, "task", { goal, done_means: done })}\n`);
         writeFileSync(join(tmp, ".gitignore"), "scratch/\n.awt/claims/\n.awt/runs/\nBRIEF.md\n.awt/*.tmp\n");
         const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 50).replace(/-+$/, "") || "node";
         for (let n = 1; n < 1000; n++) {

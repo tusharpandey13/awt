@@ -168,7 +168,7 @@ test("H3 an open scans the tree once and runs no awt per role node", async () =>
   await dirOf(r, "seat_new", seat("backend:G3"));
   const calls = readFileSync(log, "utf8").split("\n").filter(Boolean);
   const scans = calls.filter((c) => / list nodes /.test(` ${c} `));
-  assert.equal(scans.length, 1, `one tree scan per open: ${calls.join(" | ")}`);
+  assert.ok(scans.length <= 1, `at most one tree scan per open (the role index usually needs none): ${calls.join(" | ")}`);
   assert.equal(calls.filter((c) => / list refs/.test(` ${c}`)).length, 0, "no `list refs` per node");
   assert.ok(calls.length <= 8,`a takeover is a scan plus a ref, a status and a note: ${calls.join(" | ")}`);
 });
@@ -456,4 +456,108 @@ test("C30b settled() rejects with a clear error when a Paseo SDK call never retu
   r.hangProjects.on = true;
   await r.callNow("agent.open.before", openReq("seat_1", { labels: seat(), workspaceId: "wks_1" })).catch(() => {}); // returns at the hook deadline; the creation is still stuck on projects.list
   await assert.rejects(() => r.settled(300), /settled\(\) timed out after 300 ms/);
+});
+
+/** A rig whose awt takes 3 s per call while the `slow` flag file exists; the hook answers within 1200 ms. */
+const slowRig = () => {
+  const dir = mkdtempSync(join(tmpdir(), "awtslow-"));
+  const flag = join(dir, "slow");
+  const bin = join(dir, "awt");
+  writeFileSync(bin, `#!/bin/sh\nif [ -e '${flag}' ]; then sleep 3; fi\nexec '${AWT}' "$@"\n`);
+  chmodSync(bin, 0o755);
+  const r = mk({ AWT_BIN: bin }, WS); // setup opens run without a hook budget; `slow()` then restarts the plugin with the 1200 ms budget (the saved files carry over)
+  return {
+    r,
+    slow: () => {
+      writeFileSync(flag, "");
+      r.env.AWT_HOOK_MS = "1200";
+      r.env.AWT_TIMEOUT_MS = "20000";
+      r.restart();
+    },
+    fast: () => rmSync(flag, { force: true }),
+  };
+};
+const timed = async (r: Rig, id: string, over: Record<string, unknown>) => {
+  const t0 = Date.now();
+  const res = await r.callNow("agent.open.before", openReq(id, over));
+  return { dir: res.env.AWT_DIR as string | undefined, took: Date.now() - t0 };
+};
+
+test("R8-1 a seat respawned with ens.replaces gets the old node's AWT_DIR inside the hook budget while every awt call takes 3 s", { timeout: 120000 }, async () => {
+  const { r, slow, fast } = slowRig();
+  const first = await dirOf(r, "seat_1", seat());
+  await archive(r, "seat_1");
+  slow();
+  const { dir, took } = await timed(r, "seat_2", { labels: seat("backend:G3", { "ens.replaces": "seat_1" }), workspaceId: "wks_1" });
+  assert.equal(dir, first, `AWT_DIR is the old node: ${JSON.stringify(r.logs)}`);
+  assert.ok(took < 1200, `the hook answered in ${took} ms`);
+  fast();
+  await until("the takeover's ref", () => { try { return r.rows(first, "ref").some((x: any) => x.target === "paseo:agent/seat_2"); } catch { return false; } }, 60000);
+  await r.settled();
+  assert.equal(r.rows(first, "status").at(-1).status, "active");
+  assert.equal(agentNodes(r).length, 1, "no second node");
+});
+
+test("R8-2 a seat respawned without ens.replaces, and one opened after a restart, are as fast", { timeout: 120000 }, async () => {
+  const { r, slow, fast } = slowRig();
+  const first = await dirOf(r, "seat_1", seat());
+  await archive(r, "seat_1");
+  r.restart();
+  slow();
+  const a = await timed(r, "seat_2", { labels: seat(), workspaceId: "wks_1" });
+  assert.equal(a.dir, first);
+  assert.ok(a.took < 1200, `${a.took} ms`);
+  fast();
+  await r.settled();
+  // a brand-new seat (no node to take) is made in-process too
+  slow();
+  const b = await timed(r, "seat_3", { labels: seat("leader:platform"), workspaceId: "wks_1" });
+  assert.ok(b.dir && b.dir !== first, "its own node");
+  assert.ok(b.took < 1200, `${b.took} ms`);
+  fast();
+  await r.settled();
+  assert.equal(r.nodes().find((n: any) => n.key === "paseo:agent/seat_3").role, "leader:platform");
+});
+
+test("R8-3 an agent with a parent opens with AWT_DIR under the parent's node while every awt call takes 3 s", { timeout: 120000 }, async () => {
+  const { r, slow, fast } = slowRig();
+  const parent = await dirOf(r, "plain_1", {});
+  slow();
+  const { dir, took } = await timed(r, "child_1", { labels: { "paseo.parent-agent-id": "plain_1" }, workspaceId: "wks_1" });
+  assert.ok(dir, `AWT_DIR: ${JSON.stringify(r.logs)}`);
+  assert.ok(took < 1200, `${took} ms`);
+  assert.ok(dir!.startsWith(parent + "/"), "under the parent's node");
+  fast();
+  await r.settled();
+  assert.equal(agentNodes(r).filter((n: any) => n.key === "paseo:agent/child_1").length, 1);
+});
+
+test("R8-4 the first open after a plugin restart, new agent or known one, needs no awt call", { timeout: 120000 }, async () => {
+  const { r, slow, fast } = slowRig();
+  const known = await dirOf(r, "plain_1", {});
+  await r.settled();
+  r.restart();
+  slow();
+  const again = await timed(r, "plain_1", { labels: {}, reason: "load" });
+  assert.equal(again.dir, known);
+  assert.ok(again.took < 1200, `known: ${again.took} ms`);
+  const fresh = await timed(r, "plain_2", { labels: {} });
+  assert.ok(fresh.dir && fresh.dir !== known, `fresh: ${JSON.stringify(r.logs)}`);
+  assert.ok(fresh.took < 1200, `fresh: ${fresh.took} ms`);
+  fast();
+  await r.settled();
+  assert.equal(agentNodes(r).length, 2);
+});
+
+test("R8-5 backstop: an open that failed open gets its node's path at the end of its next turn", { timeout: 120000 }, async () => {
+  const { r, slow, fast } = slowRig();
+  slow();
+  const { dir } = await timed(r, "plain_9", { labels: {}, workspaceId: "wks_2" }); // a workspace never seen: the slow path, which cannot finish in 1200 ms
+  assert.equal(dir, undefined, "the open failed open");
+  fast();
+  await r.settled();
+  await r.call("agent.turn.after", { agent: agentPayload("plain_9", { workspaceId: "wks_2" }), turnId: "t1", outcome: { kind: "completed" }, timeline: [] });
+  const node = r.nodes().find((n: any) => n.key === "paseo:agent/plain_9");
+  assert.ok(node);
+  assert.ok(r.sent.some((s) => s.id === "plain_9" && s.text.includes(join(r.root, node.path))), `sent: ${JSON.stringify(r.sent)}`);
 });
