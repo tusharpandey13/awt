@@ -3,14 +3,21 @@
 Record a small fact for later.
 
 ```
-awt note TEXT
+awt note [--open OPEN] [--close CLOSE] TEXT
 ```
 
 ## Arguments
 
 | Argument | Meaning |
 |---|---|
-| `TEXT` | the fact |
+| `TEXT` | the fact, or with --close the outcome |
+
+## Flags
+
+| Flag | Meaning |
+|---|---|
+| `--open OPEN` | keep the note open until closed: promise, work, wait, child or watch; awt resume lists open notes, newest first, and never cuts them |
+| `--close CLOSE` | close the open note with this id; the text is its outcome |
 
 Global flags `--dir`, `--by` and `--model` work with every verb. Exit codes: 0 ok, 1 refused, 2 usage, 3 permissions, 4 no task or id.
 

@@ -42,7 +42,7 @@ CAPS = {
     "answer.text": 400, "ref.target": 1000, "ref.title": 120, "ref.why": 200, "ref.kind": 40, "ref.branch": 200,
     "capture.from": 40, "capture.title": 120, "capture.ref": 1000, "doc.why": 200, "effect.target": 200,
     "effect.why": 200, "effect.reason": 200, "effect.ref": 1000, "effect.how": 400, "effect.run": 1000, "effect.snapshot": 1000,
-    "effect.verify": 1000, "node.name": 60, "node.key": 200, "node.run": 40, "ref.key": 200,
+    "effect.verify": 1000, "node.name": 60, "node.key": 200, "node.run": 40, "node.role": 60, "node.parent": 200, "ref.key": 200, "note.closes": 40, "note.open": 10,
 }
 REQ = {
     "task": ["goal", "done_means"], "status": ["status"], "state": ["now", "next"], "note": ["id", "text"],
@@ -341,6 +341,8 @@ CLI_HELP = {
         "--goal": "what this task is for (250 characters)", "--done": "what finished looks like (250 characters)",
         "--kind": "make a node of this kind under the nearest enclosing node (see SPEC.md, Node tree)",
         "--name": "directory name of the new node", "--key": "stable key of the new node, such as paseo:agent/ID",
+        "--role": "with --kind: the role this node holds, such as the seat's ens.role (60 characters); a replacement agent with the same role can take the node over",
+        "--parent": "with --kind: who started this node, a free label such as paseo:agent/ID (200 characters); not the directory parent",
         "--child": "make (or find) the child node agents/RUN_KEY for a subagent you launch, and print its AWT_DIR and AWT_BY (lowercase letters, digits, -; at most 40)",
         "--hooks": "person only, ask first: install the context hooks (after compaction and /clear, and at the first prompt on claude and pi) for claude, codex, opencode, pi or all (edits that provider's own config)",
         "--uninstall": "with --hooks: remove the hook again"}),
@@ -359,21 +361,24 @@ CLI_HELP = {
         "--hook": "with --like -: the first-prompt recall for a hook (reads the prompt on stdin; prints nothing and exits 0 unless an agent node gets related records)"}),
     "state": ("Leave the handoff: where things stand and what comes next.", {
         "--now": "where things stand", "--next": "what the next session should do", "--scope": "name of a sub-unit of work"}),
-    "note": ("Record a small fact for later.", {"text": "the fact"}),
+    "note": ("Record a small fact for later.", {"text": "the fact, or with --close the outcome",
+        "--open": "keep the note open until closed: promise, work, wait, child or watch; awt resume lists open notes, newest first, and never cuts them",
+        "--close": "close the open note with this id; the text is its outcome"}),
     "decide": ("Record a choice and its reason.", {
         "choice": "the choice", "--why": "the reason (required)", "--supersedes": "id of the earlier decision this replaces",
         "--tag": "tag the decision; `rule` binds every later agent; `profile:light|build-heavy|media-device` overrides a project's placement class (repeatable)", "--related": "related records to print after writing (0 turns it off)"}),
     "ask": ("Record a question for a person.", {"text": "the question", "--related": "related records to print after writing (0 turns it off)"}),
     "answer": ("Answer a question.", {"id": "question id, such as q-1a2b3c4d", "text": "the answer"}),
     "ref": ("Record a link instead of copying its content.", {
-        "target": "URL or path; tool-call:ID links a child node to the call that launched it", "--title": "short title (required)", "--why": "why it matters", "--kind": "override the guessed kind; `sync` declares the private git remote of a two-host tree (target: its URL)",
+        "target": "URL or path; tool-call:ID links a child node to the call that launched it", "--title": "short title (required, except for --kind handoff, which defaults to `handoff YYYY-MM-DD`)", "--why": "why it matters", "--kind": "override the guessed kind; `handoff` marks a seat's handoff for a respawn; `sync` declares the private git remote of a two-host tree (target: its URL)",
         "--no-access": "mark a link the agent cannot open, so it asks a person to paste it"}),
     "capture": ("Save pasted text that cannot be linked into context/.", {
         "file": "file to read; stdin when absent or -", "--from": "where it came from, such as slack (required)",
         "--title": "short title (required)", "--ref": "URL of the original"}),
     "status": ("Set the task status; done is refused while questions or effects are open.", {"value": "active, paused or done"}),
     "doctor": ("Check the task: layout, git and its remotes, disk, settings, store. Prints ok, warn or fail per check.", {
-        "--staged": "scan staged git changes for secrets, and staged ledgers for a torn tail, changed rows and conflict markers (for .git/hooks/pre-commit)"}),
+        "--staged": "scan staged git changes for secrets, and staged ledgers for a torn tail, changed rows and conflict markers (for .git/hooks/pre-commit)",
+        "--node": "check one node only: fail when it sits under a migrated (reference only) task, whether or not it has live rows"}),
     "ingest": ("Copy agent transcripts into the store and update store.db; with --event, record one tool call.", {
         "--source": "claude, pi, opencode, paseo, ccusage (usage totals) or all; default claude",
         "--hook": "silent, exit 0 on any error (for a hook)", "--rebuild": "delete store.db and build it again from the stored logs",
@@ -521,6 +526,112 @@ def find_root(explicit=None):
         d = os.path.dirname(d)
 
 
+# ---------- one true ledger (#84 two ledgers, #75 stale ./awt, #86 live writes under a migrated task) ----------
+def other_ledger(root, explicit):
+    """#84: the ledger the cwd reaches when `root` came from --dir or AWT_DIR and is somewhere else; None when they agree or are one tree."""
+    if not (root and (explicit or os.environ.get("AWT_DIR"))):
+        return None
+    d = cwd()
+    while d and not os.path.isdir(os.path.join(d, ".awt")):
+        if os.path.dirname(d) == d:
+            return None
+        d = os.path.dirname(d)
+    r = os.path.realpath(root)
+    if not d or d == r or d.startswith(r + os.sep) or r.startswith(d + os.sep):
+        return None
+    if os.path.realpath(tree_top(d)) == os.path.realpath(tree_top(r)) and not node_info(d)["legacy"]:
+        return None  # two nodes of one tree (siblings): one ledger family, not two
+    return d
+
+
+def ledger_span(path):
+    """(by -> (first ts, last ts)) of a ledger's rows; {} when it cannot be read."""
+    span = {}
+    try:
+        with open(os.path.join(path, ".awt", "events.jsonl"), "rb") as g:
+            for ln in g:
+                try:
+                    r = json.loads(ln.decode("utf-8"))
+                    by, t = r["by"], r["ts"]
+                    if not (isinstance(by, str) and isinstance(t, str)):
+                        continue
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    continue  # a bad line is the reader's business, not this check's
+                lo, hi = span.get(by, (t, t))
+                span[by] = (min(lo, t), max(hi, t))
+    except OSError:
+        return {}
+    return span
+
+
+def two_ledgers_msg(root, other, verb="reading"):
+    last = None
+    try:  # only the tail: the other ledger can be large, and this runs on every write
+        with open(os.path.join(other, ".awt", "events.jsonl"), "rb") as g:
+            g.seek(0, 2)
+            g.seek(max(0, g.tell() - 65536))
+            m = TS_ROW.findall(g.read())
+            last = m[-1].decode() if m else None
+    except OSError:
+        pass
+    return "cwd has its own ledger %s (last write %s); %s AWT_DIR %s" % (other, last[:10] if last else "none", verb, root)
+
+
+def stale_copy(root):
+    """#75: (path, version) of a ./awt beside `root` that is older than the running awt; None when there is none or it is this file."""
+    p = os.path.join(root, "awt")
+    try:
+        if not os.path.isfile(p) or os.path.realpath(p) == os.path.realpath(__file__):
+            return None
+        with open(p, "rb") as g:
+            m = re.search(r'^VERSION\s*=\s*"([^"]+)"', g.read(65536).decode("utf-8", "replace"), re.M)
+    except OSError:
+        return None
+    vt = lambda s: tuple(int(x) for x in re.findall(r"\d+", s)[:3])
+    return (p, m.group(1)) if m and vt(m.group(1)) < vt(VERSION) else None
+
+
+def stale_copies(root, other=None):
+    """#75: the stale ./awt copies in the places an agent runs from: beside `root`, in the cwd ledger `other`, in the cwd and in its git toplevel."""
+    dirs = [root, other, cwd()]
+    try:
+        dirs.append(git(cwd(), "rev-parse", "--show-toplevel").stdout.strip() or None)
+    except (OSError, subprocess.SubprocessError, TypeError):
+        pass
+    res, seen = [], set()
+    for d in dirs:
+        d = os.path.realpath(d) if d else None
+        if d and d not in seen:
+            seen.add(d)
+            s = stale_copy(d)
+            if s:
+                res.append(s)
+    return res
+
+
+def imported_ancestor(p):
+    """#86: the nearest ancestor of node `p` that is a migrated task ("paseo:task/<ws>/imported"), or None."""
+    for a in ancestors(p):
+        k = node_info(a)["key"] or ""
+        if k.startswith("paseo:task/") and k.endswith("/imported"):
+            return a
+
+
+def live_under_migrated(root):
+    """#86: (relative path, rows) of nodes under a migrated task ("paseo:task/<ws>/imported") that have rows by anyone but migrate-paseo."""
+    res = []
+    for p in node_paths(root):
+        if not imported_ancestor(p):
+            continue
+        try:
+            n = sum(1 for r in load_at(p)["rows"] if r.get("by") != "migrate-paseo" and r.get("type") != "node")
+        except Exception:
+            n = 0
+        if n:
+            res.append((os.path.relpath(p, root) if os.path.realpath(p) != os.path.realpath(root) else ".", n))
+    return res
+
+
 # ---------- the sync lock (SPEC, Two hosts) ----------
 SYNC = None        # None: not taken yet; an fd: held shared to exit; False: gave up waiting (HS11)
 SYNC_BUSY = False  # taking it: tree_top() reads node_info(), which must not recurse
@@ -577,7 +688,7 @@ def is_node_dir(path):
 
 def node_info(path):
     """kind, name and key of the node at path, from its first row. No node row reads as a legacy task."""
-    info = dict(kind="task", name=os.path.basename(path), key=None, run=None, legacy=True)
+    info = dict(kind="task", name=os.path.basename(path), key=None, run=None, role=None, parent=None, legacy=True)
     sync_shared(path)
     try:
         with open(os.path.join(path, ".awt", "events.jsonl"), "rb") as g:
@@ -589,7 +700,7 @@ def node_info(path):
                 except (ValueError, RecursionError):
                     return info
                 if isinstance(r, dict) and r.get("type") == "node" and valid(r):
-                    info.update(kind=r["kind"], name=r["name"], key=r.get("key"), run=r.get("run"), legacy=False)
+                    info.update(kind=r["kind"], name=r["name"], key=r.get("key"), run=r.get("run"), role=r.get("role"), parent=r.get("parent"), legacy=False)
                 return info
     except OSError:
         pass
@@ -710,9 +821,16 @@ def summarize(path, base, depth=None, extra=None):
         out_ts, out_bytes = datetime.datetime.fromtimestamp(o.st_mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), o.st_size
     except OSError:
         out_ts = out_bytes = None
-    return dict(path=os.path.relpath(path, base), depth=depth, kind=info["kind"], name=info["name"], key=info["key"], run=info["run"], status=D["status"],
-                goal=(D["task"] or {}).get("goal", ""), now=st["now"] if st else None, state_ts=st["ts"] if st else None,
-                out_ts=out_ts, out_bytes=out_bytes, open_questions=len(D["open_q"]), attention_effects=len(attention(D)))
+    row = dict(path=os.path.relpath(path, base), depth=depth, kind=info["kind"], name=info["name"], key=info["key"], run=info["run"], role=info["role"], parent=info["parent"], status=D["status"],
+               goal=(D["task"] or {}).get("goal", ""), now=st["now"] if st else None, state_ts=st["ts"] if st else None,
+               out_ts=out_ts, out_bytes=out_bytes, open_questions=len(D["open_q"]), attention_effects=len(attention(D)))
+    if info["role"]:
+        # Who holds a role node, from this one pass (the Paseo plugin reads it instead of running awt once per node): the agents the plugin
+        # put on the node (refs written by `paseo-plugin` whose target is paseo:agent/ID), oldest first. A ref any other writer made is not a holder.
+        mine = sorted((r for r in D["refs"].values() if r.get("by") == "paseo-plugin" and str(r.get("target", "")).startswith("paseo:agent/")), key=lambda r: r.get("ts", ""))
+        row.update(holders=[r["target"] for r in mine], holder=mine[-1]["target"] if mine else info["key"], holder_ts=mine[-1].get("ts") if mine else None,
+                   status_by=D.get("status_by"), status_ts=D.get("status_ts"))
+    return row
 
 
 # ---------- the one writer ----------
@@ -891,6 +1009,7 @@ def load():
             D["task"] = r
         elif t == "status":
             D["status"] = r["status"]
+            D["status_by"], D["status_ts"] = r.get("by"), r.get("ts")
         elif t == "state":
             D["states"].pop(r.get("scope", "main"), None)
             D["states"][r.get("scope", "main")] = r
@@ -922,6 +1041,8 @@ def load():
         e["state"] = derive(e)
     D["bad"] = bad
     D["open_q"] = [q for i, q in D["q"].items() if i not in D["ans"]]
+    closed = {n["closes"] for n in D["notes"] if "closes" in n}
+    D["open_n"] = [n for n in D["notes"] if "open" in n and n["id"] not in closed][::-1]  # open notes (note --open), newest first
     D["cur_dec"] = [d for i, d in D["dec"].items() if i not in D["sup"]]
     return D
 
@@ -1172,6 +1293,8 @@ def brief(scope=None, git_section=True):
         o.append(children_section(kids, left))
     if D["open_q"]:
         o.append(fit("## Open questions", ["%s: %s" % (q["id"], cut(q["text"])) for q in D["open_q"]], "questions", "questions"))
+    if D["open_n"]:  # never cut by the resume caps: an open promise must not drop out of the brief
+        o.append("## Open (%d)\n" % len(D["open_n"]) + "".join("%s %s: %s\n" % (n["id"], n["open"], " ".join(n["text"].split())) for n in D["open_n"]) + "\n")
     att = attention(D)
     if att:
         o.append(fit("## Effects needing attention", [cut(c("%s %s %s" % (e["id"], e["state"], e["target"]) + ("" if FRAMED else ": " + eff_next(e)))) for e in att], "effects", "effects"))
@@ -1400,7 +1523,7 @@ def ensure_gitignore(existing_only=False):
     return bool(miss)
 
 
-def build_node(path, kind, name, key, goal, done, run=None):
+def build_node(path, kind, name, key, goal, done, run=None, role=None, parent=None):
     """Write a complete node at path. Rows go through emit(), so the secret scan and caps apply."""
     global ROOT, BY_SET
     old, ROOT, by_set = ROOT, path, BY_SET
@@ -1409,7 +1532,7 @@ def build_node(path, kind, name, key, goal, done, run=None):
         for d in NODE_DIRS[kind] + (".awt/claims",):
             os.makedirs(P(d), exist_ok=True)
         os.close(os.open(P(".awt", "events.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644))
-        emit("node", kind=kind, name=name, key=key, run=run)
+        emit("node", kind=kind, name=name, key=key, run=run, role=role, parent=parent)
         if goal:
             emit("task", goal=goal, done_means=done)
         ensure_gitignore()
@@ -1469,7 +1592,7 @@ def init_child(a):
         die("a task needs --goal and --done", "give both")
     goal = a.goal or a.name
     done = a.done or ("ongoing" if kind in ("project", "workspace") else "agent work recorded")
-    check("node", dict(kind=kind, name=a.name, key=a.key, by=BY))
+    check("node", dict(kind=kind, name=a.name, key=a.key, by=BY, **{k: v for k, v in (("role", a.role), ("parent", a.parent)) if v}))
     check("task", dict(goal=goal, done_means=done, by=BY))
     base = P(PLURAL[kind])
     if os.path.islink(base):
@@ -1495,7 +1618,7 @@ def init_child(a):
         tmp = os.path.join(base, ".new-" + os.urandom(4).hex())
         os.mkdir(tmp)
         try:
-            build_node(tmp, kind, a.name, a.key, goal, done)
+            build_node(tmp, kind, a.name, a.key, goal, done, role=a.role or None, parent=a.parent or None)
             slug, n = slugify(a.name), 1
             while True:
                 final = os.path.join(base, slug if n == 1 else "%s-%d" % (slug, n))
@@ -1863,8 +1986,10 @@ def cmd_init(a):
     ROOT = os.path.realpath(os.path.expanduser(ROOT))
     if bool(a.goal) != bool(a.done):
         die("--goal and --done go together", "give both", 2)
-    if (a.name or a.key) and not a.kind:
-        die("--name and --key need --kind", "give --kind root|project|workspace|task|agent, or drop them", 2)
+    if (a.name or a.key or a.role or a.parent) and not a.kind:
+        die("--name, --key, --role and --parent need --kind", "give --kind root|project|workspace|task|agent, or drop them", 2)
+    if a.kind == "root" and (a.role or a.parent):
+        die("a root has no role or parent", "drop --role and --parent", 2)
     tree = a.kind == "root"
     ni = node_info(ROOT)
     if not ni["legacy"] and ni["kind"] != a.kind:
@@ -1930,8 +2055,8 @@ def resume_json(scope):
         TD = load_at(tp)
         task = dict(summarize(tp, ROOT, -(anc.index(tp) + 1)), done_means=(TD["task"] or {}).get("done_means"), state=(state_order(TD) or [None])[0],
                     open_questions=TD["open_q"], attention_effects=attention(TD), decisions=task_decisions(TD))
-    return dict(node=dict(kind=info["kind"], name=info["name"], key=info["key"], legacy=info["legacy"]), status=D["status"], goal=t.get("goal"),
-                done_means=t.get("done_means"), state=sts[0] if sts else None, open_questions=D["open_q"], attention_effects=attention(D), decisions=D["cur_dec"],
+    return dict(node=dict(kind=info["kind"], name=info["name"], key=info["key"], role=info["role"], parent=info["parent"], legacy=info["legacy"]), status=D["status"], goal=t.get("goal"),
+                done_means=t.get("done_means"), state=sts[0] if sts else None, open_questions=D["open_q"], open_notes=D["open_n"], attention_effects=attention(D), decisions=D["cur_dec"],
                 lineage=[summarize(p, ROOT, -i - 1) for i, p in list(enumerate(anc))[::-1]], children=[summarize(p, ROOT, 1) for p in children(ROOT)],
                 task=task, brief=brief(scope))
 
@@ -2242,10 +2367,27 @@ def cmd_state(a):
     out("state %s updated" % scope)
 
 
+OPEN_KINDS = ("promise", "work", "wait", "child", "watch")
+
+
 def cmd_note(a):
+    if a.open and a.close:
+        die("--open and --close cannot be combined", 'awt note --open work "text"   or   awt note --close n-ID "outcome"', 2)
+    if a.open and a.open not in OPEN_KINDS:
+        die("unknown open kind %r" % a.open, "use one of: " + ", ".join(OPEN_KINDS), 2)
+    if a.close:
+        D = load()
+        n = next((x for x in D["notes"] if x["id"] == a.close), None)
+        if not n or "open" not in n:
+            die("%s is not an open note" % a.close, "list them with: awt resume (the Open section)")
+        if any(x.get("closes") == a.close for x in D["notes"]):
+            die("%s is already closed" % a.close, "pick an id from the Open section of awt resume")
+        i = new_id("n")
+        emit("note", id=i, text=a.text, closes=a.close)
+        return out("%s closed %s" % (i, a.close))
     i = new_id("n")
-    emit("note", id=i, text=a.text)
-    out(i + " noted")
+    emit("note", id=i, text=a.text, open=a.open)
+    out(i + " noted" + (" (open %s)" % a.open if a.open else ""))
 
 
 def related_limit(a):
@@ -2615,6 +2757,10 @@ def cmd_ref(a):
     if kind == "node":
         t = os.path.realpath(os.path.expanduser(a.target))
         extra = dict(path=os.path.relpath(t, ROOT), key=node_info(t)["key"])
+    if not a.title:
+        if kind != "handoff":
+            die("ref needs --title", 'give --title "short title" (only --kind handoff has a default)', 2)
+        a.title = "handoff " + time.strftime("%Y-%m-%d", time.gmtime())
     emit("ref", target=a.target, title=a.title, kind=kind, why=a.why, access="none" if a.no_access else "ok", **extra)
     out("ref %s %s" % (kind, a.target))
 
@@ -3853,6 +3999,11 @@ def cmd_doctor(a):
         res.append(level)
         out("%s %s" % (level, msg))
 
+    if getattr(a, "node", None):  # #86: is this one node under a migrated "reference only" task? Position only, no rows read.
+        n = os.path.realpath(os.path.expanduser(a.node))
+        im = imported_ancestor(n) if is_node_dir(n) else None
+        line("fail" if not is_node_dir(n) or im else "ok", "%s is not a node" % n if not is_node_dir(n) else "%s is under the migrated task %s (reference only; it needs a live task)" % (n, im) if im else "%s is not under a migrated task" % n)
+        sys.exit(1 if "fail" in res else 0)
     line("ok" if sys.version_info >= (3, 9) else "fail", "python %d.%d" % sys.version_info[:2])
     line("ok" if fts_ok() else "fail", "sqlite %s has FTS5" % sqlite3.sqlite_version if fts_ok() else "sqlite %s has no FTS5; the store and find --sessions need it (find --like falls back to a plain ranking); use a Python built with it" % (sqlite3.sqlite_version if sqlite3 else "is missing:"))
     store_checks(line)
@@ -3865,6 +4016,17 @@ def cmd_doctor(a):
             line("ok", "no task root here: per-node checks skipped (run in a task directory, or: awt doctor --dir <node>)")
         sys.exit(1 if "fail" in res else 0)
     line("ok", "task root " + ROOT)
+    o = other_ledger(ROOT, a.dir)
+    for s in stale_copies(ROOT, o):
+        line("fail", "./awt is %s, awt on PATH is %s (delete %s and run awt from PATH)" % (s[1], VERSION, s[0]))
+    if o:
+        line("warn", two_ledgers_msg(ROOT, o))
+        mine, theirs = ledger_span(ROOT), ledger_span(o)
+        both = sorted(b for b in set(mine) & set(theirs) if b and mine[b][0] <= theirs[b][1] and theirs[b][0] <= mine[b][1])
+        if both:
+            line("warn", "the same actor wrote both ledgers in overlapping periods: %s (%s and %s)" % (", ".join(both[:5]), ROOT, o))
+    for rel, n in live_under_migrated(ROOT):
+        line("warn", "%s has %d live rows under a migrated task (reference only); it needs a live task" % (rel, n))
     pr = P(".awt", ".probe-%d" % os.getpid())
     try:
         fd = os.open(pr, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o644)
@@ -6016,20 +6178,20 @@ def build():
         return q
     T, F = {}, dict(action="store_true")
     V(sp, "init", opt=[(("--goal",), T), (("--done",), T), (("--kind",), dict(choices=KINDS)), (("--name",), T), (("--key",), T),
-                         (("--child",), T),
+                         (("--child",), T), (("--role",), T), (("--parent",), T),
                          (("--hooks",), dict(choices=["claude", "codex", "opencode", "pi", "all"])), (("--uninstall",), F)])
     V(sp, "resume", opt=[(("--hook",), F), (("--framed",), F), (("--scope",), {}), (("--json",), F)])
     V(sp, "list", [("section", dict(nargs="?", choices=LISTS))], [(("--all",), F), (("--json",), F), (("--since",), T), (("--down",), F)])
     V(sp, "find", [("term", dict(nargs="?"))], [(("--up",), F), (("--down",), F), (("--tree",), F), (("--like",), T), (("--limit",), dict(type=int)), (("--sessions",), F), (("--hook",), F)])
     V(sp, "state", opt=[(("--now",), dict(required=True)), (("--next",), dict(required=True)), (("--scope",), T)])
-    V(sp, "note", [("text", T)])
+    V(sp, "note", [("text", T)], [(("--open",), T), (("--close",), T)])
     V(sp, "decide", [("choice", T)], [(("--why",), dict(required=True)), (("--supersedes",), T), (("--tag",), dict(action="append")), (("--related",), dict(type=int))])
     V(sp, "ask", [("text", T)], [(("--related",), dict(type=int))])
     V(sp, "answer", [("id", T), ("text", T)])
-    V(sp, "ref", [("target", T)], [(("--title",), dict(required=True)), (("--why",), T), (("--kind",), T), (("--no-access",), F)])
+    V(sp, "ref", [("target", T)], [(("--title",), T), (("--why",), T), (("--kind",), T), (("--no-access",), F)])
     V(sp, "capture", [("file", dict(nargs="?"))], [(("--from",), dict(required=True, dest="from_")), (("--title",), dict(required=True)), (("--ref",), T)])
     V(sp, "status", [("value", dict(choices=ENUM["status.status"]))])
-    V(sp, "doctor", opt=[(("--staged",), F)])
+    V(sp, "doctor", opt=[(("--staged",), F), (("--node",), T)])
     V(sp, "ingest", opt=[(("--source",), dict(choices=["claude", "pi", "opencode", "paseo", "ccusage", "all"], default="claude")), (("--hook",), F), (("--rebuild",), F), (("--stdin",), F), (("--event",), F)])
     V(sp, "ui", opt=[(("--port",), dict(type=int, default=8777)), (("--print-metadata",), F)])
     V(sp, "help")
@@ -6157,7 +6319,16 @@ def main(argv):
     if not ROOT:
         if a.verb == "doctor":
             return cmd_doctor(a)
-        die("no task found", "./awt init", 4)
+        die("no task found", "./awt init" if not (os.environ.get("AWT_DIR") or os.environ.get("AWT_BY")) else "use the awt_resume tool, or ask the person; an agent's node is $AWT_DIR when it is set (awt help agents), and awt init is for a task directory", 4)
+    if a.verb == "resume" or a.verb in WRITES:
+        o = other_ledger(ROOT, d)
+        if o:
+            warn(two_ledgers_msg(ROOT, o, "writing to" if a.verb in WRITES else "reading"))
+        if os.environ.get("AWT_BY") and not d and not os.environ.get("AWT_DIR"):
+            warn("agent without its node: writing to the cwd ledger %s; use the awt_resume tool, or ask the person" % ROOT)  # #73: a timed-out open
+        if a.verb == "resume":
+            for s in stale_copies(ROOT, o):
+                warn("%s is %s, awt on PATH is %s; the old copy hides newer rows (fix: awt doctor)" % (s[0], s[1], VERSION))
     globals()[("eff_" + a.eop) if a.verb == "effect" else ("cmd_" + a.verb)](a)
     if a.verb in WRITES or (a.verb == "effect" and a.eop != "show"):
         refresh_briefs(ROOT)

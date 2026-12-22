@@ -33,6 +33,12 @@ test("AWT_COMPACT_BRIEF is off unless it is 1", () => {
   assert.equal(readConfig({ AWT_COMPACT_BRIEF: "0" }).compactBrief, false);
 });
 
+test("the detached-job deadline is AWT_DETACH_MS (default 30000); bad values fall back", () => {
+  assert.equal(readConfig({}).detachMs, 30000);
+  assert.equal(readConfig({ AWT_DETACH_MS: "1500" }).detachMs, 1500);
+  for (const bad of ["0", "-3", "soon", ""]) assert.equal(readConfig({ AWT_DETACH_MS: bad }).detachMs, 30000);
+});
+
 test("the blocking-hook deadline is AWT_HOOK_MS, never above AWT_TIMEOUT_MS, and bad values fall back", () => {
   assert.equal(readConfig({ AWT_HOOK_MS: "700" }).hookMs, 700);
   assert.equal(readConfig({ AWT_HOOK_MS: "9000" }).hookMs, 5000);

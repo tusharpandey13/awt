@@ -66,7 +66,13 @@ for (const [name, script] of Object.entries(broken)) {
     const t0 = Date.now();
     const open = openReq("agt_1");
     const out = await r.call("agent.open.before", open);
-    assert.deepEqual(out, open.request);
+    if (name === "hang") {
+      // #73: out of time, the agent still gets its environment and the awt tools, but no node path.
+      assert.equal(out.env.AWT_BY, "agt_1");
+      assert.ok(out.env.AWT_MODEL);
+      assert.equal(out.env.AWT_DIR, undefined);
+      assert.ok(out.tools.some((t: any) => t.name === "awt_resume"));
+    } else assert.deepEqual(out, open.request);
     await r.call("workspace.create.after", { workspace: { id: "wks_1", projectId: "p", cwd: "/x", name: "n", archivedAt: null } });
     await r.call("agent.create.after", { agent: agentPayload("agt_1") });
     await r.call("agent.turn.before", { agent: agentPayload("agt_1"), turnId: "t" });
@@ -188,7 +194,9 @@ test("C37 one deadline covers the whole open.before chain, not each awt call", a
   const r = mk({ AWT_BIN: bin, AWT_TIMEOUT_MS: "1200" }, WS);
   const t0 = Date.now();
   const req = openReq("agt_1");
-  assert.deepEqual(await r.call("agent.open.before", req), req.request); // every call works, the chain does not fit
+  const late = await r.call("agent.open.before", req); // every call works, the chain does not fit: the agent keeps AWT_BY and the tools (#73)
+  assert.equal(late.env.AWT_BY, "agt_1");
+  assert.ok(late.tools.some((t: any) => t.name === "awt_resume"));
   assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
   assert.ok(r.logs.some((l) => l.includes("exceeded")), r.logs.join("\n"));
 });
@@ -202,7 +210,8 @@ test("C41 open.before and create.before answer inside AWT_HOOK_MS when awt is sl
   try {
     const t0 = Date.now();
     const req = openReq("agt_1");
-    assert.deepEqual(await r.call("agent.open.before", req), req.request);
+    const late = await r.call("agent.open.before", req);
+    assert.equal(late.env.AWT_BY, "agt_1"); // #73: out of time, still its environment and tools
     assert.ok(Date.now() - t0 < 1500, `open took ${Date.now() - t0} ms`);
     const t1 = Date.now();
     const create = { request: { provider: "claude", cwd: "/tmp/parsekit", title: "t", env: {}, config: { provider: "claude", cwd: "/tmp/parsekit" } } };
@@ -213,6 +222,58 @@ test("C41 open.before and create.before answer inside AWT_HOOK_MS when awt is sl
   } finally {
     r.cleanup();
   }
+});
+
+test("C73 three opens at once that time out still get AWT_BY, AWT_MODEL and the awt tools, and each ends with one node", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "awtslow73-"));
+  const bin = join(tmp, "slow-awt");
+  writeFileSync(bin, `#!/bin/sh\nsleep 0.4\nexec "${AWT}" "$@"\n`);
+  chmodSync(bin, 0o755);
+  const r = mk({ AWT_BIN: bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "300" }, WS);
+  const ids = ["agt_1", "agt_2", "agt_3"];
+  const outs = await Promise.all(ids.map((id) => r.call("agent.open.before", openReq(id))));
+  for (const [i, o] of outs.entries()) {
+    assert.equal(o.env.AWT_BY, ids[i]);
+    assert.ok(o.env.AWT_MODEL, "AWT_MODEL");
+    assert.ok(o.tools.some((t: any) => t.name === "awt_resume"), "awt_resume tool");
+  }
+  assert.ok(r.logs.some((l) => l.includes("agent.open.before agt_1") && l.includes("exceeded")), r.logs.join("\n")); // the session id is logged
+  // the first awt_resume waits for the node being made in the background, and succeeds
+  for (const [i, o] of outs.entries()) {
+    const tool = o.tools.find((t: any) => t.name === "awt_resume");
+    const res = await tool.execute({}, { agent: { id: ids[i] } });
+    assert.ok(!res.isError, res.text);
+    assert.doesNotMatch(res.text, /\.\/awt init/);
+  }
+  for (const id of ids) assert.equal(r.nodes().filter((n) => n.key === `paseo:agent/${id}`).length, 1, id);
+});
+
+test("C74 open.before and create.after racing for the agents of one workspace make one node each", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "awtslow74-"));
+  const bin = join(tmp, "slow-awt");
+  writeFileSync(bin, `#!/bin/sh\nsleep 0.15\nexec "${AWT}" "$@"\n`);
+  chmodSync(bin, 0o755);
+  const r = mk({ AWT_BIN: bin, AWT_TIMEOUT_MS: "60000", AWT_HOOK_MS: "60000" }, WS);
+  const ids = ["agt_1", "agt_2", "agt_3", "agt_4"];
+  await Promise.all(ids.flatMap((id) => [r.call("agent.open.before", openReq(id)), r.call("agent.create.after", { agent: agentPayload(id) })]));
+  for (const id of ids) assert.equal(r.nodes().filter((n) => n.key === `paseo:agent/${id}`).length, 1, id);
+});
+
+test("C75 after a daemon restart a slow open still gets AWT_DIR: the node is remembered", async () => {
+  const r = mk({}, WS);
+  const first = await r.call("agent.open.before", openReq("agt_1"));
+  const tmp = mkdtempSync(join(tmpdir(), "awtslow75-"));
+  const bin = join(tmp, "slow-awt");
+  writeFileSync(bin, `#!/bin/sh\nsleep 3\nexec "${AWT}" "$@"\n`);
+  chmodSync(bin, 0o755);
+  r.env.AWT_BIN = bin;
+  r.env.AWT_HOOK_MS = "300";
+  r.env.AWT_TIMEOUT_MS = "20000";
+  r.restart();
+  const t0 = Date.now();
+  const again = await r.call("agent.open.before", openReq("agt_1", { reason: "resume" }));
+  assert.equal(again.env.AWT_DIR, first.env.AWT_DIR);
+  assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0} ms`);
 });
 
 test("C42 a reopen of a known agent runs no awt process", async () => {

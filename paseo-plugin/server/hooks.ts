@@ -1,14 +1,14 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import type { PluginHookAgent, PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { awt, parseJson, withModel, withSignal } from "./awt.js";
+import { awt, detached, parseJson, withModel, withSignal } from "./awt.js";
 import type { AwtConfig } from "./config.js";
 import { readConfig } from "./config.js";
 import { COMPACTED_MARK, NUDGE, afterCompaction, withBlock } from "./prompt.js";
-import { Tree, clean, cut } from "./tree.js";
+import { Tree, clean, cut, type RoleNode } from "./tree.js";
 import { readProjects } from "./projects.js";
 import { readReceipt } from "./receipt.js";
 import { Pipe } from "./pipe.js";
@@ -97,6 +97,14 @@ type Log = (message: string) => void;
 
 /** Paseo records a subagent's parent only as this label in 0.15.4; `parentAgentId` is absent there. */
 const PARENT_LABEL = "paseo.parent-agent-id";
+/** The seat's role (ens), and the optional id of the agent a new one replaces. */
+const ROLE_LABEL = "ens.role";
+const REPLACES_LABEL = "ens.replaces";
+/** Enrolment (`ens.state=awt`) and the seat lineage label: both are needed for a seat (SPEC 4.1, 11.4). */
+const STATE_LABEL = "ens.state";
+const LINEAGE_LABEL = "ens/lineage";
+/** A seat role is `kind:name`, such as `backend:G3` or `leader:platform`; a bare `backend`, `worker` or `lead` is not one. */
+const SEAT_ROLE = /^[a-z][a-z0-9-]*:[^\s:][^\s]*$/i;
 const parentFromLabels = (labels?: Readonly<Record<string, string>> | null): string | null => labels?.[PARENT_LABEL] || null;
 
 /** Resolve a path through symlinks even when its tail does not exist yet (a file about to be written). */
@@ -164,7 +172,7 @@ async function safe<T>(log: Log, what: string, fallback: T, fn: () => Promise<T>
  * One deadline for a whole waiting hook (`ms`, default `cfg.timeoutMs`; the hooks the daemon waits for pass `cfg.hookMs`; not per awt call). On expiry, or when the daemon cancels the hook,
  * the hook's own running awt children are killed and the request goes through unchanged at once. Work shared with other hooks (the tree scan) runs on.
  */
-async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: Log, what: string, fallback: T, fn: () => Promise<T>, ms: number = cfg.timeoutMs): Promise<T> {
+async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: Log, what: string, fallback: T, fn: () => Promise<T>, ms: number = cfg.timeoutMs, onTimeout?: () => T): Promise<T> {
   const ac = new AbortController();
   const cancel = () => ac.abort();
   signal?.addEventListener("abort", cancel, { once: true });
@@ -173,8 +181,16 @@ async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: L
   const late = new Promise<T>((resolve) => {
     timer = setTimeout(() => {
       log(`awt plugin: ${what} exceeded ${ms} ms; continuing without awt`);
+      // `onTimeout` builds the answer from what the work had found when time ran out (#73: the agent keeps its environment).
+      // It runs before `cancel()`, whose abort event resolves the plain fallback first.
+      let answer = fallback;
+      try {
+        if (onTimeout) answer = onTimeout();
+      } catch {
+        /* the unchanged request */
+      }
+      resolve(answer);
       cancel();
-      resolve(fallback);
     }, ms);
     // A cancelled hook returns at once, also while it waits on work shared with other hooks (which is not killed).
     ac.signal.addEventListener("abort", () => resolve(fallback), { once: true });
@@ -238,7 +254,7 @@ function permissionTarget(request: unknown): string | undefined {
   return typeof v === "string" ? v : Array.isArray(v) ? v.join(" ") : undefined;
 }
 
-export function registerHooks(server: Pick<PluginServerContext, "addHook">, env: NodeJS.ProcessEnv = process.env, log: Log = (m) => console.error(m)): (() => void) & { idle: () => Promise<void> } {
+export function registerHooks(server: Pick<PluginServerContext, "addHook">, env: NodeJS.ProcessEnv = process.env, log: Log = (m) => console.error(m)): (() => void) & { idle: () => Promise<void>; settled: () => Promise<void> } {
   const cfg = readConfig(env);
   const models = modelTracker();
   const asked = new Map<string, DetectEvent>(); // permission requests awt recorded, until they are answered
@@ -257,6 +273,33 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   const compacted = new Map<string, number>();
   /** Parent of each agent seen in open.before, whose request carries labels (the later hooks' agent payload may not). */
   const parents = new Map<string, string>();
+  /**
+   * Detached work. The daemon does not wait for an after-hook, but a host such as paseo-pipeline times every hook of the plugin (8000 ms)
+   * and switches the plugin off after repeated timeouts. So an after-hook does only its synchronous bookkeeping and hands the awt work
+   * to `defer`: the hook returns at once, however loaded the host is. Jobs of one lane (an agent, a workspace) run one after the other
+   * in the order they were handed in, so a turn's stand-in handoff, ingest and receipt stay in order and a later turn's work waits for
+   * the earlier one. Each job has its own deadline (`cfg.detachMs`); when it runs out its awt children are killed, a line is logged
+   * and the next job starts, so one stuck job never stalls the lane. Jobs get a context whose signal is their own: the hook's signal
+   * belongs to a hook that has already returned.
+   */
+  const lanes = new Map<string, Promise<void>>();
+  /** The detect job of each permission request still waiting for its answer hook, so `permission.after` can run behind it. */
+  const detects = new Map<string, Promise<void>>();
+  const defer = (lane: string, what: string, ctx: PluginHookContext, job: (live: PluginHookContext) => Promise<void>): Promise<void> => {
+    // The job's signal is aborted when the job ends, by its deadline or not: a nested `within` in it then stops with the job, and an awt call it
+    // still starts is refused, so a dropped job leaves no late side effect (a compaction brief) behind.
+    const ac = new AbortController();
+    const live: PluginHookContext = { ...ctx, signal: ac.signal };
+    const tail = (lanes.get(lane) ?? Promise.resolve()).then(() => within<void>(cfg, ac.signal, log, what, undefined, () => job(live), cfg.detachMs)).finally(() => ac.abort());
+    lanes.set(lane, tail);
+    void tail.then(() => { if (lanes.get(lane) === tail) lanes.delete(lane); });
+    return tail;
+  };
+  /** Resolves when every detached job handed in so far (and any handed in meanwhile) has finished. */
+  const settled = async (): Promise<void> => {
+    // Queued node creations (#73) count too: they outlive the hook that asked for them.
+    while (lanes.size || creating.size) await Promise.all([...lanes.values(), ...[...creating.values()].map((p) => p.catch(() => {}))]);
+  };
   /** After a reload withDir is empty; an agent that already has a node is still tracked. */
   const tracked = async (id: string): Promise<boolean> => {
     if (withDir.has(id)) return true;
@@ -349,17 +392,142 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     return node;
   };
 
-  const agentNode = async (agent: { id: string; workspaceId: string | null; cwd: string; title: string | null; provider?: string; parentAgentId?: string | null; labels?: Readonly<Record<string, string>> | null }, ctx?: PluginHookContext): Promise<string> => {
+  type AgentInfo = { id: string; workspaceId: string | null; cwd: string; title: string | null; provider?: string; parentAgentId?: string | null; labels?: Readonly<Record<string, string>> | null };
+  /** Node creations in flight, by agent id; and the last one queued per workspace (#73). */
+  const creating = new Map<string, Promise<string>>();
+  const lane = new Map<string, Promise<unknown>>();
+  /** The last open.before work per agent, finished or not. */
+  const opening = new Map<string, Promise<void>>();
+  /** Waits for an open and a creation in flight, for at most `cfg.timeoutMs`; after that the caller carries on and reports what it finds. */
+  const settledOpen = async (id: string) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([(async () => { await opening.get(id); await creating.get(id)?.catch(() => {}); })(), new Promise((r) => (timer = setTimeout(r, cfg.timeoutMs)))]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  /**
+   * One creation per agent, one at a time per workspace, and it is not tied to the hook that asked: a hook that runs out of time
+   * leaves the node to finish in the background (create.after or a later call joins it), instead of killing it half made.
+   */
+  const agentNode = (agent: AgentInfo, ctx?: PluginHookContext): Promise<string> => {
+    const running = creating.get(agent.id);
+    if (running) return running;
+    const laneKey = agent.workspaceId ?? `cwd:${agent.cwd}`;
+    // The caller's model (withModel) travels with the `.then` callback.
+    const run = (lane.get(laneKey) ?? Promise.resolve()).catch(() => {}).then(() => detached(() => makeAgentNode(agent, ctx)));
+    const mine = run.finally(() => {
+      if (creating.get(agent.id) === mine) creating.delete(agent.id);
+      if (lane.get(laneKey) === mine) lane.delete(laneKey);
+    });
+    creating.set(agent.id, mine);
+    lane.set(laneKey, mine);
+    mine.catch(() => {}); // a failure reaches the callers; an abandoned creation must not be an unhandled rejection
+    return mine;
+  };
+
+  /** Agents whose last turn failed (kept outside the deferred job). Only ever consulted for the node's CURRENT holder, and only when `ens.replaces` names it. */
+  const failed = new Set<string>();
+  const holderId = (n: RoleNode): string | null => (n.holder ?? n.key)?.replace(/^paseo:agent\//, "") ?? null;
+  /**
+   * Is the node's current holder gone? Archived: the plugin's own archive hook set the node done or paused (the row's `status_by` is
+   * `paseo-plugin`; an agent that ran `awt status done` on itself is not gone). In error: only the holder's last turn counts, and only
+   * when a lead asked for this node by name (`explicit`), never a stale mark on an earlier holder.
+   */
+  const isGone = (n: RoleNode, explicit: boolean): boolean => {
+    const h = holderId(n);
+    // The status must be newer than the holder's ref: a takeover writes the new holder's ref first, so a half-finished one is not gone either.
+    if ((n.status === "done" || n.status === "paused") && n.status_by === "paseo-plugin" && (n.status_ts ?? "") >= (n.holder_ts ?? "")) return true;
+    return explicit && !!h && failed.has(h);
+  };
+
+  /**
+   * A seat is an agent that is enrolled (`ens.state=awt`), has a seat lineage and holds a seat role (`backend:G3`, `leader:<name>`).
+   * Only a seat gets a role on its node and may replace onto one (SPEC 3.1, 4.3, 11.4). Any other label set, such as the bare
+   * `ens.role=backend` or `worker` of today, is not a seat and behaves as it did before roles existed (SPEC E9).
+   */
+  const seatRole = (labels?: Readonly<Record<string, string>> | null): string | null => {
+    const role = labels?.[ROLE_LABEL]?.trim();
+    return role && SEAT_ROLE.test(role) && labels?.[STATE_LABEL]?.trim() === "awt" && !!labels?.[LINEAGE_LABEL]?.trim() ? role : null;
+  };
+
+  /**
+   * Replace-onto-node (awt #54, SPEC 3.1, 11.4). A new seat whose role equals the role of a node whose current holder is gone is opened
+   * onto that node, so the state outlives the agent id. `ens.replaces=<old agent id>` names the node explicitly. One awt scan, already
+   * made by the caller's lookup, supplies every candidate (the holder is computed by awt in that pass). Only one agent can take a node:
+   * the takeover is a claim, an exclusive mkdir named for the holder being replaced. Returns the node, or null when the agent gets a
+   * node of its own.
+   */
+  const adoptByRole = async (agent: { id: string; labels?: Readonly<Record<string, string>> | null }, key: string): Promise<string | null> => {
+    const role = seatRole(agent.labels);
+    if (!role) return null;
+    const replaces = agent.labels?.[REPLACES_LABEL]?.trim();
+    const nodes = await tree.roleNodes();
+    let held: RoleNode | undefined;
+    if (replaces) {
+      held = nodes.find((n) => n.holders.includes(`paseo:agent/${replaces}`));
+      if (!held || held.role !== role) {
+        log(`awt plugin: agent ${agent.id} (ens.role ${role}) may not take over the node of ${replaces}; its role is ${held?.role ?? "none"}; opening a node of its own`);
+        return null;
+      }
+      if (holderId(held) !== replaces) {
+        log(`awt plugin: agent ${agent.id} asked to replace ${replaces}, which no longer holds ${held.abs}; opening a node of its own`);
+        return null;
+      }
+    } else {
+      held = nodes.filter((n) => n.role === role && isGone(n, false)).sort((a, b) => (b.state_ts ?? "").localeCompare(a.state_ts ?? ""))[0];
+    }
+    if (!held) return null;
+    if (!isGone(held, !!replaces)) {
+      log(`awt plugin: agent ${agent.id} asked for ${held.abs} but its holder is still live; opening a node of its own`);
+      return null;
+    }
+    const claim = join(held.abs, ".awt", "claims", `takeover-${sha(holderId(held) ?? "none")}`);
+    try {
+      mkdirSync(dirname(claim), { recursive: true });
+      mkdirSync(claim);
+      writeFileSync(join(claim, "by"), agent.id);
+    } catch (error) {
+      let mine = false;
+      try {
+        mine = readFileSync(join(claim, "by"), "utf8") === agent.id; // this agent's own earlier attempt that did not finish
+      } catch {
+        /* unreadable: not mine */
+      }
+      if (!mine) {
+        log(`awt plugin: agent ${agent.id} lost the takeover of ${held.abs} (${error instanceof Error ? error.message : String(error)}); opening a node of its own`);
+        return null;
+      }
+    }
+    const ref = await awt(cfg, held.abs, ["ref", key, "--title", cut(`${role} (replacement)`, 120)]);
+    if (ref.code !== 0) {
+      log(`awt plugin: takeover of ${held.abs} by ${agent.id} failed at the ref (${ref.stderr.trim().slice(0, 160)}); opening a node of its own`);
+      rmSync(claim, { recursive: true, force: true });
+      return null;
+    }
+    tree.alias(key, held.abs);
+    for (const args of [["status", "active"], ["note", `replaced onto this node by agent ${agent.id} (role ${held.role}; before: ${holderId(held) ?? "unknown"})`]]) {
+      const r = await awt(cfg, held.abs, args, args[0] === "status" ? agent.id : "paseo-plugin");
+      if (r.code !== 0) log(`awt plugin: takeover of ${held.abs}: awt ${args[0]} failed (${r.stderr.trim().slice(0, 160)})`);
+    }
+    return held.abs;
+  };
+
+  const makeAgentNode = async (agent: AgentInfo, ctx?: PluginHookContext): Promise<string> => {
     const key = `paseo:agent/${agent.id}`;
-    const existing = await tree.find(key);
+    const existing = await tree.find(key, 5000); // the open hook's lookup just scanned: no second scan
     if (existing) return existing;
     if (tree.isDuplicate(key)) throw new Error(`key ${key} is carried by more than one node`);
+    const adopted = await adoptByRole(agent, key);
+    if (adopted) return adopted;
     const ws = await workspaceNode(agent.workspaceId, agent.cwd, ctx);
     const parentId = parentOf(agent);
     let parent: string | null = parentId ? await tree.find(`paseo:agent/${parentId}`) : null;
     parent ??= await taskFor(ws.node, ws.part);
     const title = (agent.title ?? "").trim() || `agent-${short(agent.id)}`;
-    const node = await tree.ensure(parent, "agent", title, key, { goal: title, done: "agent work recorded", fallback: `agent-${short(agent.id)}` });
+    const role = seatRole(agent.labels); // a bare ens.role (backend, worker) is not a seat: its node is made as before
+    const node = await tree.ensure(parent, "agent", title, key, { goal: title, done: "agent work recorded", fallback: `agent-${short(agent.id)}`, ...(role ? { role } : {}), ...(role && parentId ? { parent: `paseo:agent/${parentId}` } : {}) });
     await tree.ensureRefs(node, [{ target: key, title, why: agent.provider }]);
     return node;
   };
@@ -384,7 +552,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     try {
       return await within(cfg, ctx.signal, log, "compaction brief", false, async () => {
         const r = await tree.onNode(`paseo:agent/${id}`, (node) => awt(cfg, node, ["resume"], id));
-        if (!r || r.code !== 0 || !r.stdout.trim()) return false;
+        if (!r || r.code !== 0 || !r.stdout.trim() || ctx.signal.aborted) return false; // a job that ran out of time sends no late brief
         if (c.seq !== null) compacted.set(id, c.seq);
         try {
           await ctx.paseo.agents.ref(id).send(afterCompaction(r.stdout));
@@ -405,8 +573,9 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     description: "Print the awt brief for this agent's node: goal, lineage, rules, state, open questions. Call it first.",
     input: z.object({}),
     async execute(_input, context) {
+      await settledOpen(context.agent.id); // an open that timed out is still making the node
       const r = await tree.onNode(`paseo:agent/${context.agent.id}`, (node) => awt(cfg, node, ["resume"], context.agent.id));
-      if (!r) return { text: "No awt node for this agent yet.", isError: true };
+      if (!r) return { text: "No awt node for this agent yet (it may still be being made: call again in a moment).", isError: true };
       return r.code === 0 ? { text: r.stdout } : { text: r.stderr || "awt resume failed", isError: true };
     },
   });
@@ -419,6 +588,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     input: z.object({ query: z.string().min(1), limit: z.number().int().positive().optional() }),
     async execute(input, context) {
       const fail = (m: string) => ({ text: `awt find failed: ${m.trim().split("\n")[0] || "no output"}`.slice(0, 300), isError: true });
+      await settledOpen(context.agent.id);
       const r = await tree.onNode(`paseo:agent/${context.agent.id}`, (node) =>
         awt(cfg, node, ["find", `--like=${input.query}`, ...(input.limit ? ["--limit", String(input.limit)] : [])], context.agent.id));
       if (!r) return fail("no awt node for this agent yet");
@@ -430,11 +600,11 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   const add = (r: () => void) => removers.push(r);
 
   add(server.addHook("workspace.create.after", async ({ workspace }, ctx) => {
-    await safe(log, "workspace.create.after", undefined, async () => {
-      const p = await sdkProject(ctx, workspace.projectId);
+    defer(`workspace:${workspace.id}`, "workspace.create.after", ctx, (live) => safe(log, "workspace.create.after", undefined, async () => {
+      const p = await sdkProject(live, workspace.projectId);
       const node = await createWorkspace(await tree.root(), workspace.id, workspace.name, workspace.cwd, workspace.projectId, p.name, p.rootPath);
       await taskFor(node, workspace.id);
-    });
+    }));
   }));
 
   add(server.addHook("agent.create.before", async ({ request }, ctx) => {
@@ -452,25 +622,44 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     withDir.delete(request.agentId);
     const labelled = parentFromLabels(request.labels);
     if (labelled) parents.set(request.agentId, labelled);
-    return within(cfg, ctx.signal, log, "agent.open.before", request, async () => {
+    const key = `paseo:agent/${request.agentId}`;
+    let modelNow = `${request.provider}:default`;
+    let lateNoDir = false; // the answer after a timeout had no AWT_DIR: the agent is not nudged to record state, its shell has no node
+    const envFor = (node: string | null, model: string) => ({ ...request.env, ...(node ? { AWT_DIR: node } : {}), AWT_BY: request.agentId, AWT_MODEL: model, ...(cfg.related ? { AWT_RELATED: cfg.related } : {}), ...(cfg.recall ? { AWT_RECALL: cfg.recall } : {}), ...(cfg.recallScope ? { AWT_RECALL_SCOPE: cfg.recallScope } : {}) });
+    const toolsFor = () => [...request.tools.filter((t) => t.name !== "awt_resume" && t.name !== "awt_find"), awtResume, awtFind];
+    // #73: out of time, the agent still gets AWT_BY, AWT_MODEL, the node's path when it exists by now, and the awt tools (which find the node
+    // when they run). The node is finished in the background (agentNode is not tied to this hook), so it exists for the first awt call.
+    const late = () => {
+      const node = tree.known(key);
+      if (!node) lateNoDir = true;
+      log(`awt plugin: agent.open.before ${request.agentId} timed out; ${node ? "node known" : "node not known yet, no AWT_DIR"}`);
+      return { ...request, env: envFor(node, modelNow), tools: toolsFor() };
+    };
+    // The work starts at once and is registered, so an awt tool called after a timeout waits for it (it is not killed by the hook's deadline).
+    const body = async () => {
       // The node lookup (cached after the first, so no awt call on a reopen) and the snapshot read run side by side. A session that is
       // still being created has no snapshot to read; reopening one does, for at most OPEN_REFRESH_MS.
-      const key = `paseo:agent/${request.agentId}`;
       const [model, found] = await Promise.all([
         models.of({ id: request.agentId, provider: request.provider, cwd: request.cwd, title: request.title }, ctx, request.reason !== "create", OPEN_REFRESH_MS),
         tree.find(key).catch(() => null),
       ]);
+      modelNow = model;
       const node = found ?? (await withModel(model, () => agentNode({ id: request.agentId, workspaceId: request.workspaceId, cwd: request.cwd, title: request.title, provider: request.provider, labels: request.labels }, ctx)));
-      withDir.add(request.agentId);
-      const env = { ...request.env, AWT_DIR: node, AWT_BY: request.agentId, AWT_MODEL: model, ...(cfg.related ? { AWT_RELATED: cfg.related } : {}), ...(cfg.recall ? { AWT_RECALL: cfg.recall } : {}), ...(cfg.recallScope ? { AWT_RECALL_SCOPE: cfg.recallScope } : {}) };
-      return { ...request, env, tools: [...request.tools.filter((t) => t.name !== "awt_resume" && t.name !== "awt_find"), awtResume, awtFind] };
-    }, cfg.hookMs);
+      if (!lateNoDir) withDir.add(request.agentId);
+      return { ...request, env: envFor(node, model), tools: toolsFor() };
+    };
+    const work = body();
+    const done = work.then(() => {}, () => {});
+    opening.set(request.agentId, done);
+    void done.then(() => opening.get(request.agentId) === done && opening.delete(request.agentId));
+    return within(cfg, ctx.signal, log, `agent.open.before ${request.agentId}`, request, () => work, cfg.hookMs, late);
   }));
 
   add(server.addHook("agent.create.after", async ({ agent }, ctx) => {
-    const model = await models.of(agent, ctx);
+    defer(`agent:${agent.id}`, "agent.create.after", ctx, async (live) => {
+    const model = await models.of(agent, live);
     await safe(log, "agent.create.after", undefined, () => withModel(model, async () => {
-      const node = await agentNode(agent, ctx);
+      const node = await agentNode(agent, live);
       const parentId = parentOf(agent);
       if (parentId) {
         const parent = await tree.find(`paseo:agent/${parentId}`);
@@ -482,20 +671,26 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
         }
       }
     }));
+    });
   }));
 
   add(server.addHook("agent.turn.before", async ({ agent }) => {
     turnStart.set(agent.id, Date.now());
   }));
 
-  add(server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, ctx) => {
+  add(server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, hookCtx) => {
     const started = turnStart.get(agent.id);
     turnStart.delete(agent.id);
+    const endedMs = Date.now(); // the turn's end, not the time its job gets to run
+    if (outcome.kind === "failed") failed.add(agent.id); // synchronous bookkeeping, outside the deferred job
+    else failed.delete(agent.id);
+    // Returns at once; the work below runs detached, in order per agent (see `defer`).
+    defer(`agent:${agent.id}`, "agent.turn.after", hookCtx, async (ctx) => {
     const model = await models.of(agent, ctx); // re-read every turn: a model switch shows in the writes that follow
     // The Paseo pipe: this turn's outcome and model, for the store. Detached: it never delays or fails the turn.
     if (pipe.on) {
-      const ev = { event: "turn" as const, eid: `turn:${agent.id}:${turnId ?? started ?? Date.now()}`, agentId: agent.id, turnId: turnId ?? undefined, provider: agent.provider, model,
-        startedAt: started === undefined ? undefined : new Date(started).toISOString(), endedAt: new Date().toISOString(), outcome: outcome.kind,
+      const ev = { event: "turn" as const, eid: `turn:${agent.id}:${turnId ?? started ?? endedMs}`, agentId: agent.id, turnId: turnId ?? undefined, provider: agent.provider, model,
+        startedAt: started === undefined ? undefined : new Date(started).toISOString(), endedAt: new Date(endedMs).toISOString(), outcome: outcome.kind,
         code: outcome.kind === "failed" ? outcome.error.code : undefined };
       pipe.add(ev, true);
     }
@@ -566,24 +761,35 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       if (!data || (!data.recalled?.length && (data.empty || (cfg.receipt !== "all" && data.auto && data.counts.state === 1 && Object.keys(data.counts).length === 1)))) return; // a turn that stored nothing shows no row, whatever AWT_RECEIPT says; one whose only row is the stand-in handoff shows none unless AWT_RECEIPT=all
       await ctx.paseo.agents.ref(agent.id).timeline.append({ type: "plugin", id: `${RECEIPT_KIND}.${turnId ?? started}`, kind: RECEIPT_KIND, version: RECEIPT_VERSION, data });
     }));
+    });
   }));
 
   add(server.addHook("agent.archive.after", async ({ agent }, ctx) => {
-    const model = await models.of(agent, ctx);
-    await safe(log, "agent.archive.after", undefined, () => withModel(model, async () => {
-      await tree.onNode(`paseo:agent/${agent.id}`, (node) => tree.setStatusDoneOrPaused(node));
-    }));
+    defer(`agent:${agent.id}`, "agent.archive.after", ctx, async (live) => {
+      const model = await models.of(agent, live);
+      await safe(log, "agent.archive.after", undefined, () => withModel(model, async () => {
+        // N1: a role node is closed only by its CURRENT holder's archive. A former holder (replaced seat) that is archived leaves the live replacement's node alone.
+        const held = (await tree.roleNodes(0)).find((n) => n.holders.includes(`paseo:agent/${agent.id}`));
+        if (held && holderId(held) !== agent.id) {
+          log(`awt plugin: agent ${agent.id} archived; it is a former holder of ${held.abs} (now ${holderId(held)}), so the node is left as it is`);
+          return;
+        }
+        await tree.onNode(`paseo:agent/${agent.id}`, (node) => tree.setStatusDoneOrPaused(node));
+      }));
+    });
   }));
 
-  add(server.addHook("workspace.archive.after", async ({ workspace }) => {
-    await safe(log, "workspace.archive.after", undefined, async () => {
-      await tree.onNode(`paseo:workspace/${workspace.id}`, (node) => tree.setStatusDoneOrPaused(node));
-    });
-    // The SDK has no project archive hook and `projects.list` has no `archivedAt`: projects.json is the only source.
-    await safe(log, "workspace.archive.after project", undefined, async () => {
-      const id = workspace.projectId;
-      if (!id || !readProjects(cfg.projectsFile).get(id)?.archived) return;
-      await tree.onNode(`paseo:project/${id}`, (node) => tree.setStatusDoneOrPaused(node));
+  add(server.addHook("workspace.archive.after", async ({ workspace }, ctx) => {
+    defer(`workspace:${workspace.id}`, "workspace.archive.after", ctx, async () => {
+      await safe(log, "workspace.archive.after", undefined, async () => {
+        await tree.onNode(`paseo:workspace/${workspace.id}`, (node) => tree.setStatusDoneOrPaused(node));
+      });
+      // The SDK has no project archive hook and `projects.list` has no `archivedAt`: projects.json is the only source.
+      await safe(log, "workspace.archive.after project", undefined, async () => {
+        const id = workspace.projectId;
+        if (!id || !readProjects(cfg.projectsFile).get(id)?.archived) return;
+        await tree.onNode(`paseo:project/${id}`, (node) => tree.setStatusDoneOrPaused(node));
+      });
     });
   }));
 
@@ -591,13 +797,20 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     const mine = answeredByPlugin.delete(`${agent.id}:${requestId}`);
     pipe.add({ event: "permission_resolved", eid: `permres:${agent.id}:${requestId}`, agentId: agent.id, requestId, decision: resolution.behavior, decidedBy: mine ? "plugin" : "person", ts: new Date().toISOString() });
     // A person denied a request awt recorded as begun: that call never ran, so the effect goes back to not-sent (awt: phase "denied"). A restart forgets the pending requests, and such an effect stays begun for `effect mark`.
-    const ev = asked.get(requestId);
-    asked.delete(requestId);
-    if (!ev || resolution?.behavior !== "deny") return;
-    await safe(log, "agent.permission.after detect", undefined, async () => withModel(await models.of(agent, ctx), async () => {
-      const node = await tree.find(`paseo:agent/${agent.id}`);
-      if (node) await awt(cfg, node, ["ingest", "--event", "--hook"], agent.id, JSON.stringify({ ...ev, phase: "denied" }));
-    }));
+    // `asked` is read inside the job, after the detect job of this very request (`permission.before`) has finished.
+    const detectKey = `${agent.id}:${requestId}`;
+    const detected = detects.get(detectKey);
+    detects.delete(detectKey);
+    defer(`agent:${agent.id}`, "agent.permission.after", ctx, async (live) => {
+      await detected;
+      const ev = asked.get(requestId);
+      asked.delete(requestId);
+      if (!ev || resolution?.behavior !== "deny") return;
+      await safe(log, "agent.permission.after detect", undefined, async () => withModel(await models.of(agent, live), async () => {
+        const node = await tree.find(`paseo:agent/${agent.id}`);
+        if (node) await awt(cfg, node, ["ingest", "--event", "--hook"], agent.id, JSON.stringify({ ...ev, phase: "denied" }));
+      }));
+    });
   }));
 
   // The permissions the plugin answers: its own awt_resume and awt_find tools (they only read), and an agent touching its own
@@ -605,20 +818,26 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   add(server.addHook("agent.permission.before", async ({ agent, request }, ctx) => {
     pipe.add({ event: "permission", eid: `perm:${agent.id}:${request.id}`, agentId: agent.id, requestId: request.id, provider: agent.provider, tool: request.name, target: permissionTarget(request), ts: new Date().toISOString() });
     // Detected effects: a shell or MCP request that awt labels as outbound is recorded; a resend is left for the person with a note. Never denies.
-    await safe(log, "agent.permission.before detect", undefined, async () => withModel(await models.of(agent, ctx), async () => {
-      const ev = permissionEvent(agent, request);
-      if (!ev) return;
-      const node = await tree.find(`paseo:agent/${agent.id}`);
-      if (!node) return;
-      const r = await awt(cfg, node, ["ingest", "--event", "--hook"], agent.id, JSON.stringify(ev));
-      if (r.code === 0) {
-        asked.set(request.id, ev);
-        if (asked.size > 200) asked.delete(asked.keys().next().value!);
-      }
-      const reason = r.code === 0 ? resendReason(r.stdout) : null;
-      if (reason) await ctx.paseo.agents.ref(agent.id).timeline.append({ type: "plugin", id: `${RESEND_KIND}.${request.id}`, kind: RESEND_KIND, version: RESEND_VERSION, data: { reason: cut(clean(reason), 600) } });
+    // Detached, in a lane of its own: the resend note must not wait behind the agent's earlier jobs (a turn's work can take minutes under load), or
+    // the person approves a resend before the warning lands. Handed in before the answer is awaited, so `permission.after` (which waits for it) cannot get ahead.
+    detects.set(`${agent.id}:${request.id}`, defer(`detect:${agent.id}`, "agent.permission.before detect", ctx, async (live) => {
+      await safe(log, "agent.permission.before detect", undefined, async () => withModel(await models.of(agent, live), async () => {
+        const ev = permissionEvent(agent, request);
+        if (!ev) return;
+        const node = await tree.find(`paseo:agent/${agent.id}`);
+        if (!node) return;
+        const r = await awt(cfg, node, ["ingest", "--event", "--hook"], agent.id, JSON.stringify(ev));
+        if (r.code === 0) {
+          asked.set(request.id, ev);
+          if (asked.size > 200) asked.delete(asked.keys().next().value!);
+        }
+        const reason = r.code === 0 ? resendReason(r.stdout) : null;
+        if (reason) await live.paseo.agents.ref(agent.id).timeline.append({ type: "plugin", id: `${RESEND_KIND}.${request.id}`, kind: RESEND_KIND, version: RESEND_VERSION, data: { reason: cut(clean(reason), 600) } });
+      }));
     }));
-    await safe(log, "agent.permission.before", undefined, async () => {
+    if (detects.size > 200) detects.delete(detects.keys().next().value!);
+    // The answer comes first and under the short hook deadline (`cfg.hookMs`): an agent waits on it, and it needs no awt call when the node is known. On expiry the request is left for the person.
+    await within(cfg, ctx.signal, log, "agent.permission.before", undefined, async () => {
       if (isOwnTool(request)) {
         await ctx.paseo.agents.ref(agent.id).respondToPermission({ requestId: request.id, response: { behavior: "allow" } });
         return;
@@ -634,9 +853,9 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
         answeredByPlugin.delete(`${agent.id}:${request.id}`); // not answered: the person's later answer is the person's
         throw error;
       }
-    });
+    }, cfg.hookMs);
   }));
-  return Object.assign(() => (pipe.flush(), removers.forEach((r) => r())), { idle: () => pipe.idle() });
+  return Object.assign(() => (pipe.flush(), removers.forEach((r) => r())), { settled, idle: async () => { await settled(); await pipe.idle(); await settled(); } });
 }
 
 export type { PluginHookAgent };

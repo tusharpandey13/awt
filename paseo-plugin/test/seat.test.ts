@@ -1,0 +1,240 @@
+import assert from "node:assert/strict";
+import { test, afterEach } from "node:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AWT, agentPayload, openReq, rig, type Rig } from "./harness.js";
+
+const rigs: Rig[] = [];
+const mk = (...a: Parameters<typeof rig>) => {
+  const r = rig(...a);
+  rigs.push(r);
+  return r;
+};
+afterEach(() => rigs.splice(0).forEach((r) => r.cleanup()));
+const WS = {
+  wks_1: { name: "main", directory: "/tmp/parsekit", projectId: "prj_1" },
+  wks_2: { name: "other", directory: "/tmp/parsekit-2", projectId: "prj_1" },
+};
+/** The labels of an enrolled seat: ens.state=awt, a seat lineage and a seat role. */
+const seat = (role = "backend:G3", extra: Record<string, string> = {}) => ({ "ens.role": role, "ens.state": "awt", "ens/lineage": "G3.SEAT/r1", ...extra });
+const dirOf = async (r: Rig, id: string, labels: Record<string, string>, workspaceId = "wks_1") => (await r.call("agent.open.before", openReq(id, { labels, workspaceId }))).env.AWT_DIR as string;
+const archive = (r: Rig, id: string) => r.call("agent.archive.after", { agent: agentPayload(id), archivedAt: "2026-12-22T00:00:00Z" });
+const fail = async (r: Rig, id: string) => {
+  await r.call("agent.turn.before", { agent: agentPayload(id), turnId: "t1" });
+  await r.call("agent.turn.after", { agent: agentPayload(id), turnId: "t1", outcome: { kind: "failed", error: { code: "boom", message: "x" } }, timeline: [] });
+};
+const agentNodes = (r: Rig) => r.nodes().filter((n: any) => n.kind === "agent");
+/** A stand-in for the awt binary: logs each call's arguments, then runs the real one (or, with `old`, refuses --role/--parent like a CLI from before roles). */
+const wrapper = (log: string, old = false) => {
+  const p = join(mkdtempSync(join(tmpdir(), "awtwrap-")), "awt");
+  writeFileSync(p, `#!/bin/sh\necho "$@" >> '${log}'\n${old ? `case " $* " in *" --role "*|*" --parent "*) echo "awt: error: unrecognized arguments: --role" >&2; exit 2;; esac\n` : ""}exec '${AWT}' "$@"\n`);
+  chmodSync(p, 0o755);
+  return p;
+};
+
+test("S1 a new seat with the same role opens onto the node of an archived one", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  const node = r.nodes().find((n: any) => n.key === "paseo:agent/seat_1");
+  assert.equal(node.role, "backend:G3");
+  r.awt(first, "note", "--open", "work", "finish the parser");
+  await archive(r, "seat_1");
+  const second = await dirOf(r, "seat_2", seat());
+  assert.equal(second, first);
+  assert.match(r.awt(second, "resume"), /## Open \(1\)[\s\S]*work: finish the parser/);
+  assert.equal(r.rows(second, "status").at(-1).status, "active");
+  assert.ok(r.rows(second, "note").some((n: any) => String(n.text).includes("seat_2")));
+  assert.equal(agentNodes(r).length, 1, "no second node");
+});
+
+test("S2 the takeover survives a plugin restart", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await archive(r, "seat_1");
+  await dirOf(r, "seat_2", seat());
+  r.restart();
+  const again = await dirOf(r, "seat_2", seat());
+  assert.equal(again, first);
+  assert.equal(agentNodes(r).length, 1);
+});
+
+test("S3 a different role gets a node of its own", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await archive(r, "seat_1");
+  const other = await dirOf(r, "seat_2", seat("leader:platform"));
+  assert.notEqual(other, first);
+  assert.equal(r.nodes().find((n: any) => n.key === "paseo:agent/seat_2").role, "leader:platform");
+});
+
+test("S4 a live agent's node is never taken over", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  const second = await dirOf(r, "seat_2", seat());
+  assert.notEqual(second, first);
+});
+
+test("S5 a failed turn is not proof of loss: only a lead's ens.replaces for the current holder takes the node", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await fail(r, "seat_1");
+  assert.notEqual(await dirOf(r, "seat_2", seat()), first, "no ens.replaces: a failed turn alone leaves the node alone");
+  assert.equal(await dirOf(r, "seat_3", seat("backend:G3", { "ens.replaces": "seat_1" })), first);
+});
+
+test("S6 ens.replaces names the node, and is refused when the roles differ", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await archive(r, "seat_1");
+  const refused = await dirOf(r, "seat_2", seat("leader:platform", { "ens.replaces": "seat_1" }));
+  assert.notEqual(refused, first);
+  assert.ok(r.logs.some((l: string) => /may not take over/.test(l)), JSON.stringify(r.logs));
+  const noRole = await dirOf(r, "seat_3", { "ens.replaces": "seat_1" });
+  assert.notEqual(noRole, first);
+  assert.equal(await dirOf(r, "seat_4", seat("backend:G3", { "ens.replaces": "seat_1" })), first);
+});
+
+test("S7 a subagent records its parent on the node only when it is a seat", async () => {
+  const r = mk({}, WS);
+  await dirOf(r, "seat_1", seat());
+  await dirOf(r, "seat_2", seat("worker:W1", { "paseo.parent-agent-id": "seat_1" }));
+  assert.equal(r.nodes().find((n: any) => n.key === "paseo:agent/seat_2").parent, "paseo:agent/seat_1");
+  await r.call("agent.open.before", openReq("kid_1", { labels: { "paseo.parent-agent-id": "seat_1" } }));
+  assert.equal(r.nodes().find((n: any) => n.key === "paseo:agent/kid_1").parent ?? null, null);
+});
+
+test("H1 a stale failed mark on the first holder does not let a third agent take a live replacement's node", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await fail(r, "seat_1");
+  assert.equal(await dirOf(r, "seat_2", seat("backend:G3", { "ens.replaces": "seat_1" })), first, "the lead's replace of the failed seat works");
+  const third = await dirOf(r, "seat_3", seat());
+  assert.notEqual(third, first, "seat_2 is live and holds the node; seat_3 must not take it");
+  const fourth = await dirOf(r, "seat_4", seat("backend:G3", { "ens.replaces": "seat_1" }));
+  assert.notEqual(fourth, first, "seat_1 no longer holds the node, so naming it again is refused");
+  assert.ok(r.logs.some((l: string) => /no longer holds/.test(l)), JSON.stringify(r.logs));
+});
+
+test("N1 archiving a former holder leaves the live replacement's node active and held by it", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await fail(r, "seat_1");
+  assert.equal(await dirOf(r, "seat_2", seat("backend:G3", { "ens.replaces": "seat_1" })), first);
+  await archive(r, "seat_1");
+  assert.equal(r.rows(first, "status").at(-1).status, "active", "the node stays live");
+  const third = await dirOf(r, "seat_3", seat());
+  assert.notEqual(third, first, "seat_3 must not take seat_2's live node");
+  assert.equal(r.rows(first, "status").at(-1).status, "active");
+});
+
+test("H1b an agent that ran awt status done on itself while live is not gone", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  r.awt(first, "--by", "seat_1", "status", "done");
+  assert.notEqual(await dirOf(r, "seat_2", seat()), first);
+});
+
+test("H1c a takeover cut short after the ref (status still done) does not make the node adoptable again", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await archive(r, "seat_1");
+  r.awt(first, "--by", "paseo-plugin", "ref", "paseo:agent/seat_2", "--title", "half done takeover");
+  assert.notEqual(await dirOf(r, "seat_3", seat()), first);
+});
+
+test("H2 only an enrolled seat with a seat role replaces; a bare ens.role behaves as before", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "back_1", { "ens.role": "backend" });
+  assert.equal(r.nodes().find((n: any) => n.key === "paseo:agent/back_1").role ?? null, null, "no role recorded for a bare ens.role");
+  await archive(r, "back_1");
+  assert.notEqual(await dirOf(r, "back_2", { "ens.role": "backend" }), first, "bare role, no ens.state");
+  assert.notEqual(await dirOf(r, "back_3", { "ens.role": "backend", "ens.state": "awt", "ens/lineage": "G3.SEAT/r1" }), first, "enrolled but a bare role");
+  const s1 = await dirOf(r, "seat_1", seat());
+  await archive(r, "seat_1");
+  assert.notEqual(await dirOf(r, "seat_2", { "ens.role": "backend:G3", "ens/lineage": "G3.SEAT/r1" }), s1, "seat role but not enrolled");
+  assert.notEqual(await dirOf(r, "seat_3", { "ens.role": "backend:G3", "ens.state": "awt" }), s1, "enrolled but no lineage");
+  assert.notEqual(await dirOf(r, "seat_4", { "ens.role": "backend:G3", "ens.state": "other", "ens/lineage": "G3.SEAT/r1" }), s1, "ens.state is not awt");
+  assert.equal(await dirOf(r, "seat_5", seat()), s1, "the enrolled seat still replaces");
+});
+
+test("H3 an open scans the tree once and runs no awt per role node", async () => {
+  const log = join(mkdtempSync(join(tmpdir(), "awtlog-")), "calls.log");
+  const r = mk({ AWT_BIN: wrapper(log) }, WS);
+  for (let i = 0; i < 6; i++) await dirOf(r, `seat_${i}`, seat(`backend:G${i}`));
+  await archive(r, "seat_3");
+  writeFileSync(log, "");
+  await dirOf(r, "seat_new", seat("backend:G3"));
+  const calls = readFileSync(log, "utf8").split("\n").filter(Boolean);
+  const scans = calls.filter((c) => / list nodes /.test(` ${c} `));
+  assert.equal(scans.length, 1, `one tree scan per open: ${calls.join(" | ")}`);
+  assert.equal(calls.filter((c) => / list refs/.test(` ${c}`)).length, 0, "no `list refs` per node");
+  assert.ok(calls.length <= 8,`a takeover is a scan plus a ref, a status and a note: ${calls.join(" | ")}`);
+});
+
+test("M1 two agents with the same role opening together: one takes the node, the other gets its own", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await archive(r, "seat_1");
+  const [a, b] = await Promise.all([dirOf(r, "seat_2", seat(), "wks_1"), dirOf(r, "seat_3", seat(), "wks_2")]);
+  assert.equal([a, b].filter((d) => d === first).length, 1, `exactly one takes ${first}: ${a} ${b}`);
+  assert.notEqual(a, b);
+  const holders = r.nodes().find((n: any) => n.path && n.key === "paseo:agent/seat_1").holders;
+  assert.equal(holders.length, 2, "the first holder and one replacement");
+});
+
+test("M1b a retry by the same agent after a half-finished takeover completes it; a different agent is refused", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await archive(r, "seat_1");
+  const claims = join(first, ".awt", "claims");
+  // seat_2 crashed after taking the claim, before its ref.
+  const name = `takeover-${createHash("sha1").update("seat_1").digest("hex").slice(0, 16)}`;
+  mkdirSync(join(claims, name), { recursive: true });
+  writeFileSync(join(claims, name, "by"), "seat_2");
+  assert.notEqual(await dirOf(r, "seat_3", seat()), first, "another agent cannot pass the claim");
+  assert.ok(r.logs.some((l: string) => /lost the takeover/.test(l)), JSON.stringify(r.logs));
+  assert.equal(await dirOf(r, "seat_2", seat()), first, "the claimant itself finishes it");
+  assert.ok(r.rows(first, "ref").some((x: any) => x.target === "paseo:agent/seat_2" && x.by === "paseo-plugin"));
+});
+
+test("M2 a ref a stranger wrote on a role node does not steer an agent onto it", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  r.awt(first, "--by", "mallory", "ref", "paseo:agent/victim", "--title", "forged holder");
+  const victim = await dirOf(r, "victim", {});
+  assert.notEqual(victim, first);
+  r.restart();
+  assert.equal(await dirOf(r, "victim", {}), victim, "and it keeps its own node after a restart");
+});
+
+test("M3 an awt CLI from before roles: the node is still made, without a role, and the log says to install the CLI first", async () => {
+  const log = join(mkdtempSync(join(tmpdir(), "awtlog-")), "calls.log");
+  const r = mk({ AWT_BIN: wrapper(log, true) }, WS);
+  const dir = await dirOf(r, "seat_1", seat());
+  assert.ok(existsSync(dir));
+  assert.equal(r.nodes().find((n: any) => n.key === "paseo:agent/seat_1").role ?? null, null);
+  assert.ok(r.logs.some((l: string) => /too old.*install the new CLI first|install the new CLI first/.test(l)), JSON.stringify(r.logs));
+});
+
+test("S8 ens.replaces naming a node whose holder is live is refused", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  assert.notEqual(await dirOf(r, "seat_2", seat("backend:G3", { "ens.replaces": "seat_1" })), first);
+  assert.ok(r.logs.some((l: string) => /still live/.test(l)), JSON.stringify(r.logs));
+});
+
+test("S9 with several gone nodes of one role, the one with the newest state wins", async () => {
+  const r = mk({}, WS);
+  const a = await dirOf(r, "seat_a", seat());
+  const b = await dirOf(r, "seat_b", seat()); // seat_a is live, so seat_b has its own node, with the same role
+  assert.notEqual(a, b);
+  r.awt(a, "state", "--now", "older", "--next", "x");
+  r.awt(b, "state", "--now", "newer", "--next", "y");
+  await archive(r, "seat_b");
+  await archive(r, "seat_a");
+  const newest = r.nodes().filter((n: any) => n.role === "backend:G3").sort((x: any, y: any) => String(y.state_ts).localeCompare(String(x.state_ts)))[0];
+  assert.equal(await dirOf(r, "seat_c", seat()), join(r.root, newest.path), "the node with the newest state is taken");
+  assert.equal(r.nodes().filter((n: any) => n.kind === "agent").length, 2, "no third node");
+});

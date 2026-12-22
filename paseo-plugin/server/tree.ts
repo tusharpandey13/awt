@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { awt, detached, parseJson, type AwtResult } from "./awt.js";
@@ -14,7 +14,19 @@ export interface NodeRow {
   status: string;
   now: string | null;
   state_ts: string | null;
+  role?: string | null;
+  parent?: string | null;
+  /** Role nodes only, computed by awt in the same pass as the listing: the agents the plugin put on the node (refs it wrote, oldest first), the latest of them, and when. */
+  holders?: string[];
+  holder?: string | null;
+  holder_ts?: string | null;
+  /** Who set the node's status and when (the plugin sets done or paused at archive). */
+  status_by?: string | null;
+  status_ts?: string | null;
 }
+
+/** A node that holds a role (awt #54), with its absolute path. */
+export type RoleNode = NodeRow & { abs: string; holders: string[] };
 
 export const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
 export const cut = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n - 1).trimEnd() + "~");
@@ -25,7 +37,29 @@ export class Tree {
   private duplicated = new Set<string>();
   private rootReady?: Promise<string>;
 
-  constructor(readonly cfg: AwtConfig, private readonly log: (message: string) => void = () => {}) {}
+  /** Agent key -> node path from the last run (AWT_NODES_FILE). A hint for `known()` only: `find` still checks the tree, so a duplicate or a moved node is never trusted. */
+  private persisted = new Map<string, string>();
+
+  constructor(readonly cfg: AwtConfig, private readonly log: (message: string) => void = () => {}) {
+    try {
+      for (const [k, v] of Object.entries(JSON.parse(readFileSync(cfg.nodesFile, "utf8")) as Record<string, unknown>)) if (typeof v === "string") this.persisted.set(k, v);
+    } catch {
+      /* none yet, or unreadable: a hint only */
+    }
+  }
+
+  private remember(entries: [string, string][]): void {
+    let changed = false;
+    for (const [k, v] of entries) if (k.startsWith("paseo:agent/") && this.persisted.get(k) !== v) (this.persisted.set(k, v), (changed = true));
+    if (!changed) return;
+    try {
+      const tmp = `${this.cfg.nodesFile}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.persisted)));
+      renameSync(tmp, this.cfg.nodesFile);
+    } catch (error) {
+      this.log(`awt plugin: could not save ${this.cfg.nodesFile}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 
   /** Creates the root once per process. Idempotent on disk. */
   root(): Promise<string> {
@@ -42,22 +76,31 @@ export class Tree {
   }
 
   /** Finds or creates a child by key. A refused name (for example one that matches the secret scan) falls back to `fallback`. */
-  async ensure(parent: string, kind: Exclude<Kind, "root">, name: string, key: string, opts: { goal?: string; done?: string; fallback?: string } = {}): Promise<string> {
+  async ensure(parent: string, kind: Exclude<Kind, "root">, name: string, key: string, opts: { goal?: string; done?: string; fallback?: string; role?: string; parent?: string } = {}): Promise<string> {
     const cached = this.cached(key);
     if (cached) return cached;
     if (this.duplicated.has(key)) throw new Error(`key ${key} is carried by more than one node`);
     const attempt = async (label: string, goal: string | undefined) => {
       const args = ["init", "--kind", kind, "--name", cut(clean(label) || key, 60), "--key", key];
+      if (opts.role) args.push("--role", cut(clean(opts.role), 60));
+      if (opts.parent) args.push("--parent", cut(clean(opts.parent), 200));
       const g = goal ?? (kind === "task" ? label : undefined);
       if (g) args.push("--goal", cut(clean(g) || "work", 250), "--done", cut(clean(opts.done ?? "done") || "done", 250));
       return awt(this.cfg, parent, args);
     };
     let r = await attempt(name, opts.goal);
+    if (r.code === 2 && (opts.role || opts.parent) && /unrecognized arguments|--role|--parent/.test(r.stderr)) {
+      // An awt CLI from before roles (the CLI must be installed BEFORE this plugin): make the node without them, and say so. The seat then has no role to be replaced by.
+      this.log(`awt plugin: the awt CLI at ${this.cfg.bin} does not know --role/--parent (too old); install the new CLI first. Making ${key} without a role`);
+      opts = { ...opts, role: undefined, parent: undefined };
+      r = await attempt(name, opts.goal);
+    }
     if (r.code !== 0 && opts.fallback) r = await attempt(opts.fallback, opts.fallback);
     const parts = r.stdout.trim().split(/\s+/);
     if (r.code !== 0 || parts[0] !== "init" || !parts[1]) throw new Error(`awt init ${kind} failed: ${r.stderr.trim().slice(0, 160)}`);
     const path = join(parent, parts[1]);
     this.keys.set(key, path);
+    this.remember([[key, path]]);
     return path;
   }
 
@@ -71,11 +114,18 @@ export class Tree {
     return path;
   }
 
+  /** The node for `key` when it is already known, without any lookup: this process's cache, else the path saved by an earlier run if it is still on disk. */
+  known(key: string): string | null {
+    const saved = this.persisted.get(key);
+    return this.cached(key) ?? (saved && !this.duplicated.has(key) && existsSync(join(saved, ".awt")) ? saved : null);
+  }
+
   /** Finds a node by key anywhere in the tree. A key carried by more than one node is an error: logged, and null. */
-  async find(key: string): Promise<string | null> {
+  async find(key: string, freshMs = 0): Promise<string | null> {
     const cached = this.cached(key);
     if (cached) return cached;
-    await this.scan();
+    // `freshMs`: a caller that has just missed on this key (the open hook, then node creation) does not scan the whole tree a second time.
+    if (!(freshMs > 0 && Date.now() - this.scannedAt <= freshMs)) await this.scan();
     return this.keys.get(key) ?? null;
   }
 
@@ -106,15 +156,40 @@ export class Tree {
     const r = await awt(this.cfg, root, ["list", "nodes", "--all", "--json"]);
     const seen = new Map<string, string>();
     const dups = new Set<string>();
-    for (const row of parseJson<NodeRow[]>(r.stdout, [])) {
+    const rows = parseJson<NodeRow[]>(r.stdout, []);
+    for (const row of rows) {
       if (!row.key) continue;
       if (seen.has(row.key)) dups.add(row.key);
       else seen.set(row.key, join(root, row.path));
     }
+    // A node that holds a role may have been taken over by a replacement agent. awt lists, in this same pass, the agents the PLUGIN put on
+    // the node (`holders`; a ref any other writer made does not count, so no agent can be steered onto a node by a ref it did not get from us).
+    this.roleRows = rows.filter((x) => x.role).map((x) => ({ ...x, abs: join(root, x.path), holders: Array.isArray(x.holders) ? x.holders.filter((h) => typeof h === "string") : [] }));
+    for (const n of this.roleRows) for (const h of n.holders) if (h.startsWith("paseo:agent/") && !seen.has(h)) seen.set(h, n.abs);
+    this.scannedAt = Date.now();
     for (const k of dups) if (!this.duplicated.has(k)) this.log(`awt plugin: key ${k} is carried by more than one node; ignoring it`);
     this.duplicated = dups;
     for (const [k, path] of seen) if (!dups.has(k)) this.keys.set(k, path);
+    this.remember([...seen].filter(([k]) => !dups.has(k)));
     for (const k of dups) this.keys.delete(k);
+  }
+
+  private roleRows: RoleNode[] = [];
+  private scannedAt = 0;
+
+  /**
+   * Every node that holds a role, from the scan the caller's own `find` just made (a miss scans). No further awt process runs here:
+   * one scan per open. A scan older than `maxAgeMs` is redone, so a caller that did not just scan still sees the tree as it is.
+   */
+  async roleNodes(maxAgeMs = 5000): Promise<RoleNode[]> {
+    if (Date.now() - this.scannedAt > maxAgeMs) await this.scan();
+    return this.roleRows;
+  }
+
+  /** From now on `key` finds `node` (the same ref is on disk, so a restart finds it too, and so does the saved hint). */
+  alias(key: string, node: string): void {
+    this.keys.set(key, node);
+    this.remember([[key, node]]);
   }
 
   /** True when the last lookup found `key` on more than one node. */

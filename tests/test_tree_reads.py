@@ -80,7 +80,7 @@ class Reads(test_tree.TreeBase):
             if os.path.isdir(os.path.join(dp, ".awt")) and dp != root:
                 walked.append(os.path.relpath(dp, root))
         self.assertEqual(sorted(r["path"] for r in rows), sorted(walked))
-        self.assertEqual(set(rows[0]), {"path", "kind", "name", "key", "run", "status", "goal", "now", "state_ts", "out_ts", "out_bytes", "open_questions", "attention_effects", "depth"})
+        self.assertEqual(set(rows[0]), {"path", "kind", "name", "key", "run", "status", "goal", "now", "state_ts", "out_ts", "out_bytes", "open_questions", "attention_effects", "depth", "role", "parent"})
         by = {r["name"]: r for r in rows}
         self.assertEqual(by["chat-1"]["now"], "doing x")
         self.assertEqual(by["sub-1"]["open_questions"], 1)
@@ -106,7 +106,7 @@ class Reads(test_tree.TreeBase):
         decs = json.loads(self.ok("list", "decisions", "--json").stdout)
         self.assertEqual(decs[0]["tags"], ["rule"])
         r = json.loads(self.ok("resume", "--json").stdout)
-        self.assertEqual({"node", "status", "goal", "done_means", "state", "open_questions", "attention_effects", "decisions", "lineage", "children", "task", "brief"}, set(r))
+        self.assertEqual({"node", "status", "goal", "done_means", "state", "open_questions", "open_notes", "attention_effects", "decisions", "lineage", "children", "task", "brief"}, set(r))
         self.assertIsNone(r["task"])
         self.assertIn("# awt task", r["brief"])
 
@@ -354,7 +354,7 @@ class Review(test_tree.TreeBase):
         r = json.loads(self.ok("resume", "--json", "--scope", "side", root=n).stdout)
         self.assertEqual(r["state"]["scope"], "side")
         self.assertEqual(set(r["task"]), {"path", "depth", "kind", "name", "key", "run", "status", "goal", "now", "state_ts", "out_ts", "out_bytes",
-                                          "open_questions", "attention_effects", "done_means", "state", "decisions"})
+                                          "open_questions", "attention_effects", "done_means", "state", "decisions", "role", "parent"})
         self.assertEqual(r["task"]["name"], "Fix login")
 
     def test_local_decisions_survive_inherited_rules(self):
