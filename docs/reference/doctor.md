@@ -3,7 +3,7 @@
 Check the task: layout, git and its remotes, disk, settings, store. Prints ok, warn or fail per check.
 
 ```
-awt doctor [--staged]
+awt doctor [--staged] [--node NODE]
 ```
 
 ## Flags
@@ -11,6 +11,7 @@ awt doctor [--staged]
 | Flag | Meaning |
 |---|---|
 | `--staged` | scan staged git changes for secrets, and staged ledgers for a torn tail, changed rows and conflict markers (for .git/hooks/pre-commit) |
+| `--node NODE` | check one node only: fail when it sits under a migrated (reference only) task, whether or not it has live rows |
 
 Global flags `--dir`, `--by` and `--model` work with every verb. Exit codes: 0 ok, 1 refused, 2 usage, 3 permissions, 4 no task or id.
 

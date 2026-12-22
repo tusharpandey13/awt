@@ -363,9 +363,14 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   const lane = new Map<string, Promise<unknown>>();
   /** The last open.before work per agent, finished or not. */
   const opening = new Map<string, Promise<void>>();
+  /** Waits for an open and a creation in flight, for at most `cfg.timeoutMs`; after that the caller carries on and reports what it finds. */
   const settled = async (id: string) => {
-    await opening.get(id);
-    await creating.get(id)?.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([(async () => { await opening.get(id); await creating.get(id)?.catch(() => {}); })(), new Promise((r) => (timer = setTimeout(r, cfg.timeoutMs)))]);
+    } finally {
+      clearTimeout(timer);
+    }
   };
   /**
    * One creation per agent, one at a time per workspace, and it is not tied to the hook that asked: a hook that runs out of time
@@ -445,7 +450,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     async execute(_input, context) {
       await settled(context.agent.id); // an open that timed out is still making the node
       const r = await tree.onNode(`paseo:agent/${context.agent.id}`, (node) => awt(cfg, node, ["resume"], context.agent.id));
-      if (!r) return { text: "No awt node for this agent yet.", isError: true };
+      if (!r) return { text: "No awt node for this agent yet (it may still be being made: call again in a moment).", isError: true };
       return r.code === 0 ? { text: r.stdout } : { text: r.stderr || "awt resume failed", isError: true };
     },
   });
@@ -494,13 +499,15 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     if (labelled) parents.set(request.agentId, labelled);
     const key = `paseo:agent/${request.agentId}`;
     let modelNow = `${request.provider}:default`;
+    let lateNoDir = false; // the answer after a timeout had no AWT_DIR: the agent is not nudged to record state, its shell has no node
     const envFor = (node: string | null, model: string) => ({ ...request.env, ...(node ? { AWT_DIR: node } : {}), AWT_BY: request.agentId, AWT_MODEL: model, ...(cfg.related ? { AWT_RELATED: cfg.related } : {}), ...(cfg.recall ? { AWT_RECALL: cfg.recall } : {}), ...(cfg.recallScope ? { AWT_RECALL_SCOPE: cfg.recallScope } : {}) });
     const toolsFor = () => [...request.tools.filter((t) => t.name !== "awt_resume" && t.name !== "awt_find"), awtResume, awtFind];
     // #73: out of time, the agent still gets AWT_BY, AWT_MODEL, the node's path when it exists by now, and the awt tools (which find the node
     // when they run). The node is finished in the background (agentNode is not tied to this hook), so it exists for the first awt call.
     const late = () => {
       const node = tree.known(key);
-      log(`awt plugin: agent.open.before ${request.agentId} timed out; ${node ? "node ready" : "node still being made, no AWT_DIR"}`);
+      if (!node) lateNoDir = true;
+      log(`awt plugin: agent.open.before ${request.agentId} timed out; ${node ? "node known" : "node not known yet, no AWT_DIR"}`);
       return { ...request, env: envFor(node, modelNow), tools: toolsFor() };
     };
     // The work starts at once and is registered, so an awt tool called after a timeout waits for it (it is not killed by the hook's deadline).
@@ -513,11 +520,13 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       ]);
       modelNow = model;
       const node = found ?? (await withModel(model, () => agentNode({ id: request.agentId, workspaceId: request.workspaceId, cwd: request.cwd, title: request.title, provider: request.provider, labels: request.labels }, ctx)));
-      withDir.add(request.agentId);
+      if (!lateNoDir) withDir.add(request.agentId);
       return { ...request, env: envFor(node, model), tools: toolsFor() };
     };
     const work = body();
-    opening.set(request.agentId, work.then(() => {}, () => {}));
+    const done = work.then(() => {}, () => {});
+    opening.set(request.agentId, done);
+    void done.then(() => opening.get(request.agentId) === done && opening.delete(request.agentId));
     return within(cfg, ctx.signal, log, `agent.open.before ${request.agentId}`, request, () => work, cfg.hookMs, late);
   }));
 

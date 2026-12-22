@@ -242,6 +242,34 @@ test("C73 three opens at once that time out still get AWT_BY, AWT_MODEL and the 
   for (const id of ids) assert.equal(r.nodes().filter((n) => n.key === `paseo:agent/${id}`).length, 1, id);
 });
 
+test("C74 open.before and create.after racing for the agents of one workspace make one node each", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "awtslow74-"));
+  const bin = join(tmp, "slow-awt");
+  writeFileSync(bin, `#!/bin/sh\nsleep 0.15\nexec "${AWT}" "$@"\n`);
+  chmodSync(bin, 0o755);
+  const r = mk({ AWT_BIN: bin, AWT_TIMEOUT_MS: "60000", AWT_HOOK_MS: "60000" }, WS);
+  const ids = ["agt_1", "agt_2", "agt_3", "agt_4"];
+  await Promise.all(ids.flatMap((id) => [r.call("agent.open.before", openReq(id)), r.call("agent.create.after", { agent: agentPayload(id) })]));
+  for (const id of ids) assert.equal(r.nodes().filter((n) => n.key === `paseo:agent/${id}`).length, 1, id);
+});
+
+test("C75 after a daemon restart a slow open still gets AWT_DIR: the node is remembered", async () => {
+  const r = mk({}, WS);
+  const first = await r.call("agent.open.before", openReq("agt_1"));
+  const tmp = mkdtempSync(join(tmpdir(), "awtslow75-"));
+  const bin = join(tmp, "slow-awt");
+  writeFileSync(bin, `#!/bin/sh\nsleep 3\nexec "${AWT}" "$@"\n`);
+  chmodSync(bin, 0o755);
+  r.env.AWT_BIN = bin;
+  r.env.AWT_HOOK_MS = "300";
+  r.env.AWT_TIMEOUT_MS = "20000";
+  r.restart();
+  const t0 = Date.now();
+  const again = await r.call("agent.open.before", openReq("agt_1", { reason: "resume" }));
+  assert.equal(again.env.AWT_DIR, first.env.AWT_DIR);
+  assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0} ms`);
+});
+
 test("C42 a reopen of a known agent runs no awt process", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "awtcount-"));
   const bin = join(tmp, "count-awt");

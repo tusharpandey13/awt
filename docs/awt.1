@@ -216,10 +216,13 @@ active, paused or done
 .SS doctor
 Check the task: layout, git and its remotes, disk, settings, store. Prints ok, warn or fail per check.
 .PP
-.B awt doctor [\-\-staged]
+.B awt doctor [\-\-staged] [\-\-node NODE]
 .TP
 .B \-\-staged
 scan staged git changes for secrets, and staged ledgers for a torn tail, changed rows and conflict markers (for .git/hooks/pre\-commit)
+.TP
+.B \-\-node NODE
+check one node only: fail when it sits under a migrated (reference only) task, whether or not it has live rows
 .SS ingest
 Copy agent transcripts into the store and update store.db; with \-\-event, record one tool call.
 .PP
