@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, afterEach } from "node:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -284,7 +284,98 @@ test("F1c a failed node scan on archive leaves the node untouched and logs it", 
   assert.ok(r.logs.some((l: string) => /scan failed, so its holder is unknown/.test(l)), JSON.stringify(r.logs));
 });
 
-test("C30b settled() rejects with a clear error when a Paseo SDK call never returns", async () => {
+/** A stand-in awt that waits while `<dir>/block` exists before running a call whose arguments contain ` <sub> `. */
+const gated = (sub: string, after = false) => {
+  const dir = mkdtempSync(join(tmpdir(), "awtgate-"));
+  const flag = join(dir, "block");
+  const bin = join(dir, "awt");
+  const wait = `while [ -e '${flag}' ]; do sleep 0.1; done`;
+  writeFileSync(bin, after
+    ? `#!/bin/sh\ncase " $* " in *" ${sub} "*) '${AWT}' "$@"; rc=$?; ${wait}; exit $rc;; esac\nexec '${AWT}' "$@"\n` // the call lands first, then it is held
+    : `#!/bin/sh\ncase " $* " in *" ${sub} "*) ${wait};; esac\nexec '${AWT}' "$@"\n`);
+  chmodSync(bin, 0o755);
+  return { bin, flag };
+};
+const until = async (what: string, ok: () => boolean, ms = 8000) => {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((res) => setTimeout(res, 50));
+  }
+};
+
+test("F1a2 a real takeover racing a real archive: the takeover claims first, the archive leaves the node to the replacement", { timeout: 30000 }, async () => {
+  const g = gated("ref");
+  const r = mk({ AWT_BIN: g.bin }, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await fail(r, "seat_1");
+  writeFileSync(g.flag, ""); // the takeover stops at its ref, holding its claim
+  const open = r.callNow("agent.open.before", openReq("seat_2", { labels: seat("backend:G3", { "ens.replaces": "seat_1" }), workspaceId: "wks_1" }));
+  await until("the takeover's claim", () => existsSync(join(first, ".awt", "claims", claimName("seat_1"))));
+  void r.callNow("agent.archive.after", { agent: agentPayload("seat_1"), archivedAt: "2026-12-22T00:00:00Z" });
+  await until("the archive to meet the claim", () => r.logs.some((l: string) => /takeover holds or held the claim/.test(l)));
+  rmSync(g.flag);
+  assert.equal(((await open) as any).env.AWT_DIR, first);
+  await r.settled();
+  assert.equal(r.rows(first, "status").at(-1).status, "active", "the replacement's node is not closed by the former holder's archive");
+});
+
+test("R4-1 a takeover that meets a live archive's claim waits for it and still carries the node over", { timeout: 30000 }, async () => {
+  const g = gated("status", true);
+  const r = mk({ AWT_BIN: g.bin, AWT_HOOK_MS: "20000", AWT_TIMEOUT_MS: "20000" }, WS); // a slow runner must not push the open past the hook deadline
+  const first = await dirOf(r, "seat_1", seat());
+  writeFileSync(g.flag, ""); // the archive's `status done` lands, then it is held before it releases its claim: the holder reads as gone, the claim is still there
+  void r.callNow("agent.archive.after", { agent: agentPayload("seat_1"), archivedAt: "2026-12-22T00:00:00Z" });
+  await until("the archive's status to land", () => r.rows(first, "status").at(-1)?.status === "done");
+  assert.ok(existsSync(join(first, ".awt", "claims", claimName("seat_1"))), "the archive still holds its claim");
+  const open = r.callNow("agent.open.before", openReq("seat_2", { labels: seat("backend:G3", { "ens.replaces": "seat_1" }), workspaceId: "wks_1" }));
+  setTimeout(() => rmSync(g.flag), 800);
+  assert.equal(((await open) as any).env.AWT_DIR, first, `the seat's node is carried over, not a fresh one: ${JSON.stringify(r.logs)}`);
+  await r.settled();
+  assert.equal(agentNodes(r).length, 1);
+  assert.equal(r.rows(first, "status").at(-1).status, "active");
+});
+
+test("R4-2 a stale claim left by a dead archive does not block the seat", { timeout: 30000 }, async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await archive(r, "seat_1");
+  const claim = join(first, ".awt", "claims", claimName("seat_1"));
+  mkdirSync(claim, { recursive: true });
+  writeFileSync(join(claim, "by"), "archive:seat_1");
+  writeFileSync(join(claim, "ts"), String(Date.now() - 10 * 60_000)); // ten minutes old
+  assert.equal(await dirOf(r, "seat_2", seat("backend:G3", { "ens.replaces": "seat_1" })), first);
+  assert.ok(r.logs.some((l: string) => /archive claim .* is stale/.test(l)), JSON.stringify(r.logs));
+});
+
+test("R4-3a a failed node scan does not stop a non-seat agent's archive", { timeout: 30000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "awtscan-"));
+  const flag = join(dir, "fail-scan");
+  const bin = join(dir, "awt");
+  writeFileSync(bin, `#!/bin/sh\nif [ -e '${flag}' ]; then case " $* " in *" list nodes "*) echo "scan failed" >&2; exit 1;; esac; fi\nexec '${AWT}' "$@"\n`);
+  chmodSync(bin, 0o755);
+  const r = mk({ AWT_BIN: bin }, WS);
+  const node = await dirOf(r, "worker_1", { "ens.role": "worker" }); // a bare role is not a seat
+  writeFileSync(flag, "");
+  await archive(r, "worker_1");
+  assert.equal(r.rows(node, "status").at(-1).status, "done", "a non-seat's node is closed even when the scan fails");
+});
+
+test("R4-3b a scan that exits 0 with output that does not parse is a failed scan: a seat's node is left alone", { timeout: 30000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "awtscan-"));
+  const flag = join(dir, "garble-scan");
+  const bin = join(dir, "awt");
+  writeFileSync(bin, `#!/bin/sh\nif [ -e '${flag}' ]; then case " $* " in *" list nodes "*) echo "not json"; exit 0;; esac; fi\nexec '${AWT}' "$@"\n`);
+  chmodSync(bin, 0o755);
+  const r = mk({ AWT_BIN: bin }, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  writeFileSync(flag, "");
+  await archive(r, "seat_1");
+  assert.ok(!["done", "paused"].includes(r.rows(first, "status").at(-1)?.status), "an unreadable scan leaves a seat's node alone");
+  assert.ok(r.logs.some((l: string) => /scan failed, so its holder is unknown/.test(l)), JSON.stringify(r.logs));
+});
+
+test("C30b settled() rejects with a clear error when a Paseo SDK call never returns", { timeout: 20000 }, async () => {
   const r = mk({ AWT_TIMEOUT_MS: "1500", AWT_DETACH_MS: "1500" }, WS);
   r.hangProjects.on = true;
   await r.callNow("agent.open.before", openReq("seat_1", { labels: seat(), workspaceId: "wks_1" })).catch(() => {}); // returns at the hook deadline; the creation is still stuck on projects.list

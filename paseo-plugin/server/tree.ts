@@ -156,8 +156,9 @@ export class Tree {
     const r = await awt(this.cfg, root, ["list", "nodes", "--all", "--json"]);
     const seen = new Map<string, string>();
     const dups = new Set<string>();
-    const rows = parseJson<NodeRow[]>(r.stdout, []);
-    this.scanOk = r.code === 0; // a failed scan leaves `roleRows` empty: no caller may read that as "no node has a holder"
+    const parsed = parseJson<unknown>(r.stdout, null);
+    const rows = Array.isArray(parsed) ? (parsed as NodeRow[]) : [];
+    this.scanOk = r.code === 0 && Array.isArray(parsed); // R4-3: exit 0 with output that does not parse is a failed scan too; a failed scan leaves `roleRows` empty: no caller may read that as "no node has a holder"
     for (const row of rows) {
       if (!row.key) continue;
       if (seen.has(row.key)) dups.add(row.key);
@@ -190,6 +191,12 @@ export class Tree {
   async roleNodes(maxAgeMs = 5000): Promise<RoleNode[]> {
     if (Date.now() - this.scannedAt > maxAgeMs) await this.scan();
     return this.roleRows;
+  }
+
+  /** `roleNodes()` with the scan's verdict read in the same step (no await between the rows and `ok`). */
+  async roleScan(maxAgeMs = 5000): Promise<{ rows: RoleNode[]; ok: boolean }> {
+    if (Date.now() - this.scannedAt > maxAgeMs) await this.scan();
+    return { rows: this.roleRows, ok: this.scanOk };
   }
 
   /** From now on `key` finds `node` (the same ref is on disk, so a restart finds it too, and so does the saved hint). */
