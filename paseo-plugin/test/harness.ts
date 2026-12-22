@@ -49,7 +49,9 @@ export interface Rig {
   /** The hook alone: returns when the hook does, with any detached work still running. */
   callNow(name: string, payload: unknown): Promise<any>;
   /** Resolves when all detached hook work handed in so far is done. */
-  settled(): Promise<void>;
+  settled(maxMs?: number): Promise<void>;
+  /** While on, `projects.list` never returns (a hung Paseo SDK call). */
+  hangProjects: { on: boolean };
   hooks: Map<string, Handler>;
   /** A new plugin process on the same tree: empty caches. */
   restart(): void;
@@ -79,7 +81,8 @@ export function rig(extraEnv: Record<string, string | undefined> = {}, workspace
   const items = new Map<string, unknown[]>();
   const failRespond = { on: false };
   const runtime = new Map<string, string | null>();
-  let stop: { idle: () => Promise<void>; settled: () => Promise<void> } = { idle: async () => {}, settled: async () => {} };
+  const hangProjects = { on: false };
+  let stop: { idle: () => Promise<void>; settled: (maxMs?: number) => Promise<void> } = { idle: async () => {}, settled: async () => {} };
   const start = () => (stop = registerHooks({ addHook: (name: string, fn: Handler) => (hooks.set(name, fn), () => hooks.delete(name)) } as any, env, (m) => logs.push(m)));
   start();
   // Typed against the SDK, so a mock cannot drift from the real shapes.
@@ -97,7 +100,7 @@ export function rig(extraEnv: Record<string, string | undefined> = {}, workspace
         return h as ReturnType<PaseoApi["workspaces"]["ref"]>;
       },
     },
-    projects: { list: async () => ({ requestId: "r1", projects: [project] }) },
+    projects: { list: async () => (hangProjects.on ? new Promise<never>(() => {}) : { requestId: "r1", projects: [project] }) },
     agents: { ref: (id: string) => ({ runtimeInfo: null as unknown, refresh: async function (this: { runtimeInfo: unknown }) { const m = runtime.get(id); this.runtimeInfo = m ? { provider: "claude", sessionId: null, model: m } : null; return null; }, timeline: { append: async (item: Rig["appended"][number]["item"]) => { if (failAppend.on) throw new Error("append refused"); appended.push({ id, item }); return { ok: true }; }, refetch: async (o: Record<string, unknown> = {}) => { refetchOpts.push(o); if (failRefetch.n > 0) { failRefetch.n--; throw new Error("timeline unavailable"); } return pages.get(id) ?? ({ entries: [...(said.get(id) ?? []).map((text) => ({ item: { type: "assistant_message", text } })), ...(items.get(id) ?? []).map((item) => ({ item }))] }); } }, send: async (text: string) => { if (sendMode.mode === "hang") return new Promise<void>(() => {}); if (sendMode.mode === "fail") throw new Error("send refused"); sent.push({ id, text }); }, respondToPermission: async (o: { requestId: string; response: { behavior: string } }) => { if (failRespond.on) throw new Error("respond refused"); answered.push({ id, requestId: o.requestId, behavior: o.response.behavior }); } }) as unknown as ReturnType<PaseoApi["agents"]["ref"]> },
   } satisfies Partial<{ [K in keyof PaseoApi]: Partial<PaseoApi[K]> }>;
   const ctx = { paseo, signal: new AbortController().signal };
@@ -118,7 +121,8 @@ export function rig(extraEnv: Record<string, string | undefined> = {}, workspace
       if (!h) throw new Error("no hook " + name);
       return h(payload, ctx);
     },
-    settled: () => stop.settled(),
+    settled: (maxMs) => stop.settled(maxMs),
+    hangProjects,
     awt: (dir, ...args) => run(dir, args),
     nodes: () => (existsSync(join(root, ".awt")) ? JSON.parse(run(root, ["list", "nodes", "--all", "--json"])) : []),
     rows: (node, type) => readFileSync(join(node, ".awt", "events.jsonl"), "utf8").split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l)).filter((r) => !type || r.type === type),

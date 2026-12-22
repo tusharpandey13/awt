@@ -238,3 +238,55 @@ test("S9 with several gone nodes of one role, the one with the newest state wins
   assert.equal(await dirOf(r, "seat_c", seat()), join(r.root, newest.path), "the node with the newest state is taken");
   assert.equal(r.nodes().filter((n: any) => n.kind === "agent").length, 2, "no third node");
 });
+
+const claimName = (id: string) => `takeover-${createHash("sha1").update(id).digest("hex").slice(0, 16)}`;
+
+test("F1a an archive that meets a takeover's claim leaves the node alone; without a claim it closes and clears its claim", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  // A takeover of seat_1 is between its claim and its ref: the archive's holder check must not be acted on.
+  const claim = join(first, ".awt", "claims", claimName("seat_1"));
+  mkdirSync(claim, { recursive: true });
+  writeFileSync(join(claim, "by"), "seat_2");
+  await archive(r, "seat_1");
+  assert.ok(!["done", "paused"].includes(r.rows(first, "status").at(-1)?.status), "the node stays live while a takeover holds the claim");
+  assert.ok(r.logs.some((l: string) => /takeover holds or held the claim/.test(l)), JSON.stringify(r.logs));
+  assert.ok(existsSync(claim), "the takeover's claim is not the archive's to remove");
+  // No takeover: the current holder's archive still closes the node, and its claim is gone so a later explicit replacement works.
+  const r2 = mk({}, WS);
+  const node = await dirOf(r2, "seat_1", seat());
+  await archive(r2, "seat_1");
+  assert.equal(r2.rows(node, "status").at(-1).status, "done");
+  assert.ok(!existsSync(join(node, ".awt", "claims", claimName("seat_1"))), "the archive's claim is released");
+  assert.equal(await dirOf(r2, "seat_2", seat("backend:G3", { "ens.replaces": "seat_1" })), node);
+});
+
+test("F1b archiving the current holder after a takeover closes the node", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await fail(r, "seat_1");
+  assert.equal(await dirOf(r, "seat_2", seat("backend:G3", { "ens.replaces": "seat_1" })), first);
+  await archive(r, "seat_2");
+  assert.equal(r.rows(first, "status").at(-1).status, "done");
+});
+
+test("F1c a failed node scan on archive leaves the node untouched and logs it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "awtscan-"));
+  const flag = join(dir, "fail-scan");
+  const bin = join(dir, "awt");
+  writeFileSync(bin, `#!/bin/sh\nif [ -e '${flag}' ]; then case " $* " in *" list nodes "*) echo "scan failed" >&2; exit 1;; esac; fi\nexec '${AWT}' "$@"\n`);
+  chmodSync(bin, 0o755);
+  const r = mk({ AWT_BIN: bin }, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  writeFileSync(flag, "");
+  await archive(r, "seat_1");
+  assert.ok(!["done", "paused"].includes(r.rows(first, "status").at(-1)?.status), "a holder that cannot be read leaves the node alone");
+  assert.ok(r.logs.some((l: string) => /scan failed, so its holder is unknown/.test(l)), JSON.stringify(r.logs));
+});
+
+test("C30b settled() rejects with a clear error when a Paseo SDK call never returns", async () => {
+  const r = mk({ AWT_TIMEOUT_MS: "1500", AWT_DETACH_MS: "1500" }, WS);
+  r.hangProjects.on = true;
+  await r.callNow("agent.open.before", openReq("seat_1", { labels: seat(), workspaceId: "wks_1" })).catch(() => {}); // returns at the hook deadline; the creation is still stuck on projects.list
+  await assert.rejects(() => r.settled(300), /settled\(\) timed out after 300 ms/);
+});

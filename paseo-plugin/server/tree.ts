@@ -157,6 +157,7 @@ export class Tree {
     const seen = new Map<string, string>();
     const dups = new Set<string>();
     const rows = parseJson<NodeRow[]>(r.stdout, []);
+    this.scanOk = r.code === 0; // a failed scan leaves `roleRows` empty: no caller may read that as "no node has a holder"
     for (const row of rows) {
       if (!row.key) continue;
       if (seen.has(row.key)) dups.add(row.key);
@@ -176,6 +177,11 @@ export class Tree {
 
   private roleRows: RoleNode[] = [];
   private scannedAt = 0;
+  private scanOk = true;
+  /** False when the last `list nodes` exited nonzero (timeout, crash): `roleNodes()` is then empty, not authoritative. */
+  get lastScanOk(): boolean {
+    return this.scanOk;
+  }
 
   /**
    * Every node that holds a role, from the scan the caller's own `find` just made (a miss scans). No further awt process runs here:
