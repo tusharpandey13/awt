@@ -541,10 +541,18 @@ def ledger_span(path):
     """(by -> (first ts, last ts)) of a ledger's rows; {} when it cannot be read."""
     span = {}
     try:
-        for r in load_at(path)["rows"]:
-            lo, hi = span.get(r.get("by"), (r["ts"], r["ts"]))
-            span[r.get("by")] = (min(lo, r["ts"]), max(hi, r["ts"]))
-    except Exception:
+        with open(os.path.join(path, ".awt", "events.jsonl"), "rb") as g:
+            for ln in g:
+                try:
+                    r = json.loads(ln.decode("utf-8"))
+                    by, t = r["by"], r["ts"]
+                    if not (isinstance(by, str) and isinstance(t, str)):
+                        continue
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    continue  # a bad line is the reader's business, not this check's
+                lo, hi = span.get(by, (t, t))
+                span[by] = (min(lo, t), max(hi, t))
+    except OSError:
         return {}
     return span
 
@@ -6231,7 +6239,7 @@ def main(argv):
     if not ROOT:
         if a.verb == "doctor":
             return cmd_doctor(a)
-        die("no task found", "./awt init" if not os.environ.get("AWT_DIR") and os.path.isfile(os.path.join(cwd() or "", "awt")) else "ask the person; an agent's node is $AWT_DIR (awt help agents), and awt init is for a task directory", 4)
+        die("no task found", "./awt init" if not (os.environ.get("AWT_DIR") or os.environ.get("AWT_BY")) else "ask the person; an agent's node is $AWT_DIR (awt help agents), and awt init is for a task directory", 4)
     if a.verb == "resume" or a.verb in WRITES:
         o = other_ledger(ROOT, d)
         if o:

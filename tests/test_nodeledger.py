@@ -86,7 +86,7 @@ class MigratedTask(Base):
 
     def make(self, parent, kind, name, key, by="paseo-plugin", goal=None):
         args = ["--by", by, "init", "--kind", kind, "--name", name, "--key", key] + (["--goal", goal, "--done", "reference only"] if goal else [])
-        return os.path.join(parent, {"project": "projects", "workspace": "workspaces", "task": "tasks", "agent": "agents"}[kind], self.ok(*args, root=parent).stdout.split()[1])
+        return os.path.join(parent, self.ok(*args, root=parent).stdout.split()[1])  # "init projects/p project"
 
     def tree(self):
         self.root = os.path.join(self.tmp, "store")
@@ -119,9 +119,10 @@ class NoNodeFix(Base):
     def test_resume_in_a_tree_install_never_prints_dot_awt_init(self):
         empty = os.path.join(self.tmp, "empty")
         os.mkdir(empty)
-        r = self.awt("resume", root="", cwd=empty)
+        r = self.awt("resume", root="", cwd=empty, env=dict(self.env, AWT_BY="agt_1"))  # an agent whose open lost AWT_DIR still has AWT_BY
         self.assertEqual(r.returncode, 4)
         self.assertNotIn("./awt init", r.stderr)
+        self.assertNotIn("awt init\n", r.stderr.replace("awt init is for", ""))
         self.assertIn("awt help agents", r.stderr)
 
     def test_a_task_directory_with_its_own_copy_still_says_dot_awt_init(self):
