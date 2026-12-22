@@ -55,7 +55,7 @@ const broken: Record<string, string> = {
   empty: "#!/bin/sh\nexit 0\n",
 };
 for (const [name, script] of Object.entries(broken)) {
-  test(`C31 awt ${name}: every hook returns in time and the agent is untouched`, async () => {
+  test(`C31 awt ${name}: every hook returns in time; no node is made (a hang still gets its env and tools, #73)`, async () => {
     const tmp = mkdtempSync(join(tmpdir(), "awtfake-"));
     const bin = name === "missing" ? join(tmp, "no-such-awt") : join(tmp, "fake-awt");
     if (name !== "missing") {

@@ -254,7 +254,7 @@ function permissionTarget(request: unknown): string | undefined {
   return typeof v === "string" ? v : Array.isArray(v) ? v.join(" ") : undefined;
 }
 
-export function registerHooks(server: Pick<PluginServerContext, "addHook">, env: NodeJS.ProcessEnv = process.env, log: Log = (m) => console.error(m)): (() => void) & { idle: () => Promise<void>; settled: () => Promise<void> } {
+export function registerHooks(server: Pick<PluginServerContext, "addHook">, env: NodeJS.ProcessEnv = process.env, log: Log = (m) => console.error(m)): (() => void) & { idle: () => Promise<void>; settled: (maxMs?: number) => Promise<void> } {
   const cfg = readConfig(env);
   const models = modelTracker();
   const asked = new Map<string, DetectEvent>(); // permission requests awt recorded, until they are answered
@@ -296,9 +296,23 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     return tail;
   };
   /** Resolves when every detached job handed in so far (and any handed in meanwhile) has finished. */
-  const settled = async (): Promise<void> => {
+  const settled = async (maxMs: number = cfg.detachMs * 2): Promise<void> => {
     // Queued node creations (#73) count too: they outlive the hook that asked for them.
-    while (lanes.size || creating.size) await Promise.all([...lanes.values(), ...[...creating.values()].map((p) => p.catch(() => {}))]);
+    // C30 bound: a Paseo SDK call that never returns (workspaces.refresh, projects.list) must not hang the caller; on the deadline it rejects.
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`awt plugin: settled() timed out after ${maxMs} ms with ${lanes.size} lane(s) and ${creating.size} node creation(s) still pending`)), maxMs);
+    });
+    try {
+      await Promise.race([
+        (async () => {
+          while (lanes.size || creating.size) await Promise.all([...lanes.values(), ...[...creating.values()].map((p) => p.catch(() => {}))]);
+        })(),
+        deadline,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   };
   /** After a reload withDir is empty; an agent that already has a node is still tracked. */
   const tracked = async (id: string): Promise<boolean> => {
@@ -769,12 +783,35 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       const model = await models.of(agent, live);
       await safe(log, "agent.archive.after", undefined, () => withModel(model, async () => {
         // N1: a role node is closed only by its CURRENT holder's archive. A former holder (replaced seat) that is archived leaves the live replacement's node alone.
-        const held = (await tree.roleNodes(0)).find((n) => n.holders.includes(`paseo:agent/${agent.id}`));
+        const rows = await tree.roleNodes(0);
+        if (!tree.lastScanOk) {
+          // F1: the holder cannot be read, so the node cannot be proven closable; leave it alone rather than close a live replacement's node.
+          log(`awt plugin: agent ${agent.id} archived; the node scan failed, so its holder is unknown and the node is left as it is`);
+          return;
+        }
+        const held = rows.find((n) => n.holders.includes(`paseo:agent/${agent.id}`));
         if (held && holderId(held) !== agent.id) {
           log(`awt plugin: agent ${agent.id} archived; it is a former holder of ${held.abs} (now ${holderId(held)}), so the node is left as it is`);
           return;
         }
-        await tree.onNode(`paseo:agent/${agent.id}`, (node) => tree.setStatusDoneOrPaused(node));
+        if (!held) {
+          await tree.onNode(`paseo:agent/${agent.id}`, (node) => tree.setStatusDoneOrPaused(node));
+          return;
+        }
+        // F1: the holder check and the status write are one step against a takeover: take the same exclusive claim a takeover takes.
+        const claim = join(held.abs, ".awt", "claims", `takeover-${sha(agent.id)}`);
+        try {
+          mkdirSync(dirname(claim), { recursive: true });
+          mkdirSync(claim);
+        } catch (error) {
+          log(`awt plugin: agent ${agent.id} archived; a takeover holds or held the claim on ${held.abs} (${error instanceof Error ? error.message : String(error)}), so the node is left as it is`);
+          return;
+        }
+        try {
+          await tree.onNode(`paseo:agent/${agent.id}`, (node) => tree.setStatusDoneOrPaused(node));
+        } finally {
+          rmSync(claim, { recursive: true, force: true }); // so a later explicit replacement of this holder still works
+        }
       }));
     });
   }));
