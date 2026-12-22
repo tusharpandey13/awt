@@ -467,7 +467,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       let timer: NodeJS.Timeout | undefined;
       return Promise.race([p.catch(() => {}), new Promise<void>((r) => { timer = setTimeout(r, cfg.timeoutMs); })]).finally(() => clearTimeout(timer));
     };
-    const mine: Promise<string> = (pending ? waitArchive(pending).then(joinLane) : joinLane()).finally(() => {
+    // R6-1: the archive scanned before it wrote `status done`; that scan (under 250 ms old when the write is fast) must not serve the takeover.
+    const mine: Promise<string> = (pending ? waitArchive(pending).then(() => tree.invalidate()).then(joinLane) : joinLane()).finally(() => {
       if (creating.get(agent.id) === mine) creating.delete(agent.id);
     });
     creating.set(agent.id, mine);
@@ -845,10 +846,10 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       const model = await models.of(agent, live);
       await safe(log, "agent.archive.after", undefined, () => withModel(model, async () => {
         // N1: a role node is closed only by its CURRENT holder's archive. A former holder (replaced seat) that is archived leaves the live replacement's node alone.
-        const { rows, ok } = await tree.roleScan(0);
         // The archive hook's agent payload carries no labels: use what the open saw. An agent not known to be a non-seat (e.g. after a restart) counts as a seat.
         const isSeat = seatKind.get(agent.id) ?? true;
-        seatKind.delete(agent.id); // R5-4: the decision is made; the map does not grow
+        seatKind.delete(agent.id); // R5-4/R6-4b: read and dropped before the scan, so a throwing scan cannot leave a stale entry
+        const { rows, ok } = await tree.roleScan(0);
         if (!ok && isSeat) {
           // F1/R4-3: only a seat can have been replaced. Its holder cannot be read, so the node cannot be proven closable; leave it alone
           // rather than close a live replacement's node. Any other agent's node is closed through the cached key as before.
@@ -884,9 +885,10 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     });
     // R5-2a: a seat that replaces this agent awaits the job (see agentNode).
     archiving.set(agent.id, job);
-    void job.finally(() => {
+    const clean = (): void => {
       if (archiving.get(agent.id) === job) archiving.delete(agent.id);
-    });
+    };
+    void job.then(clean, clean); // R6-4a: no unhandled rejection if the job ever rejects
   }));
 
   add(server.addHook("workspace.archive.after", async ({ workspace }, ctx) => {

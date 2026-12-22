@@ -397,6 +397,19 @@ test("R5-2 a replacement waits for the archive in flight before it joins the lan
   assert.equal(r.rows(first, "status").at(-1).status, "active");
 });
 
+test("R6-1 a replacement opened while a FAST archive is in flight (status write under 250 ms) still adopts the old node with its state", { timeout: 60000 }, async () => {
+  const r = mk({ AWT_HOOK_MS: "20000", AWT_TIMEOUT_MS: "20000" }, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  const arch = r.callNow("agent.archive.after", { agent: agentPayload("seat_1"), archivedAt: "2026-12-22T00:00:00Z" }); // no gate: the archive scans, then writes `status done` at once
+  const open = r.callNow("agent.open.before", openReq("seat_2", { labels: seat("backend:G3", { "ens.replaces": "seat_1" }), workspaceId: "wks_1" }));
+  await Promise.all([arch, open]);
+  await r.settled();
+  const node = r.nodes().find((n: any) => n.role === "backend:G3");
+  assert.ok(node.holders.includes("paseo:agent/seat_2"), `seat_2 holds the carried-over node: ${JSON.stringify(node)} ${JSON.stringify(r.logs)}`);
+  assert.equal(agentNodes(r).length, 1, "no fresh node for seat_2");
+  assert.equal(r.rows(first, "status").at(-1).status, "active");
+});
+
 test("R5-4 a worker reopened after a restart is not treated as a seat when the scan fails", { timeout: 30000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "awtscan-"));
   const flag = join(dir, "fail-scan");
