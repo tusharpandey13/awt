@@ -106,7 +106,7 @@ Latest `state` per `scope` is current. Latest `task` row is the goal. Latest `st
 | `ui [--port N]` | Below. |
 | `status active\|paused\|done` | `done` is refused while any question is unanswered or any effect is `planned`, `begun` or `unknown`; the refusal lists them. |
 | `effect plan\|begin\|mark\|show` | Below. |
-| `doctor [--staged]` | Below. |
+| `doctor [--staged] [--node DIR]` | Below. `--node` checks one node: it fails when the node sits under a migrated `paseo:task/*/imported` task, and reads no rows. |
 | `ingest [--source claude\|pi\|opencode\|paseo\|ccusage\|all] [--hook] [--stdin] [--rebuild]` | Below. |
 
 An unknown first word is an intent, not a verb. `awt X ...` with X not a verb prints `error: awt: no verb 'X'` and one `fix:` line, exits 2, runs nothing and writes nothing. The fix is a small table in `awt` (`VERB_INTENT`): crossref, xref, related, similar, recall, context, lookup, search, grep give `awt find --like "REST OF ARGS"`, where an argument starting `-` is dropped (so `awt xref --help` never suggests `--like "--help"`), `--x=V` keeps `V`, the value after `--limit` is dropped, and `<the task as a sentence>` stands in when nothing is left, and mention `awt find TERM` for exact text; handoff, brief, load, show give `awt resume`; checkpoint, handoff-save give `awt state --now ... --next ...`; anything else gives `awt help`. `save` keeps its own removed-verb message. Aliases are not added: the word stays unknown.

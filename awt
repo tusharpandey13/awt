@@ -373,7 +373,8 @@ CLI_HELP = {
         "--title": "short title (required)", "--ref": "URL of the original"}),
     "status": ("Set the task status; done is refused while questions or effects are open.", {"value": "active, paused or done"}),
     "doctor": ("Check the task: layout, git and its remotes, disk, settings, store. Prints ok, warn or fail per check.", {
-        "--staged": "scan staged git changes for secrets, and staged ledgers for a torn tail, changed rows and conflict markers (for .git/hooks/pre-commit)"}),
+        "--staged": "scan staged git changes for secrets, and staged ledgers for a torn tail, changed rows and conflict markers (for .git/hooks/pre-commit)",
+        "--node": "check one node only: fail when it sits under a migrated (reference only) task, whether or not it has live rows"}),
     "ingest": ("Copy agent transcripts into the store and update store.db; with --event, record one tool call.", {
         "--source": "claude, pi, opencode, paseo, ccusage (usage totals) or all; default claude",
         "--hook": "silent, exit 0 on any error (for a hook)", "--rebuild": "delete store.db and build it again from the stored logs",
@@ -519,6 +520,112 @@ def find_root(explicit=None):
         if os.path.dirname(d) == d:
             return None
         d = os.path.dirname(d)
+
+
+# ---------- one true ledger (#84 two ledgers, #75 stale ./awt, #86 live writes under a migrated task) ----------
+def other_ledger(root, explicit):
+    """#84: the ledger the cwd reaches when `root` came from --dir or AWT_DIR and is somewhere else; None when they agree or are one tree."""
+    if not (root and (explicit or os.environ.get("AWT_DIR"))):
+        return None
+    d = cwd()
+    while d and not os.path.isdir(os.path.join(d, ".awt")):
+        if os.path.dirname(d) == d:
+            return None
+        d = os.path.dirname(d)
+    r = os.path.realpath(root)
+    if not d or d == r or d.startswith(r + os.sep) or r.startswith(d + os.sep):
+        return None
+    if os.path.realpath(tree_top(d)) == os.path.realpath(tree_top(r)) and not node_info(d)["legacy"]:
+        return None  # two nodes of one tree (siblings): one ledger family, not two
+    return d
+
+
+def ledger_span(path):
+    """(by -> (first ts, last ts)) of a ledger's rows; {} when it cannot be read."""
+    span = {}
+    try:
+        with open(os.path.join(path, ".awt", "events.jsonl"), "rb") as g:
+            for ln in g:
+                try:
+                    r = json.loads(ln.decode("utf-8"))
+                    by, t = r["by"], r["ts"]
+                    if not (isinstance(by, str) and isinstance(t, str)):
+                        continue
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    continue  # a bad line is the reader's business, not this check's
+                lo, hi = span.get(by, (t, t))
+                span[by] = (min(lo, t), max(hi, t))
+    except OSError:
+        return {}
+    return span
+
+
+def two_ledgers_msg(root, other, verb="reading"):
+    last = None
+    try:  # only the tail: the other ledger can be large, and this runs on every write
+        with open(os.path.join(other, ".awt", "events.jsonl"), "rb") as g:
+            g.seek(0, 2)
+            g.seek(max(0, g.tell() - 65536))
+            m = TS_ROW.findall(g.read())
+            last = m[-1].decode() if m else None
+    except OSError:
+        pass
+    return "cwd has its own ledger %s (last write %s); %s AWT_DIR %s" % (other, last[:10] if last else "none", verb, root)
+
+
+def stale_copy(root):
+    """#75: (path, version) of a ./awt beside `root` that is older than the running awt; None when there is none or it is this file."""
+    p = os.path.join(root, "awt")
+    try:
+        if not os.path.isfile(p) or os.path.realpath(p) == os.path.realpath(__file__):
+            return None
+        with open(p, "rb") as g:
+            m = re.search(r'^VERSION\s*=\s*"([^"]+)"', g.read(65536).decode("utf-8", "replace"), re.M)
+    except OSError:
+        return None
+    vt = lambda s: tuple(int(x) for x in re.findall(r"\d+", s)[:3])
+    return (p, m.group(1)) if m and vt(m.group(1)) < vt(VERSION) else None
+
+
+def stale_copies(root, other=None):
+    """#75: the stale ./awt copies in the places an agent runs from: beside `root`, in the cwd ledger `other`, in the cwd and in its git toplevel."""
+    dirs = [root, other, cwd()]
+    try:
+        dirs.append(git(cwd(), "rev-parse", "--show-toplevel").stdout.strip() or None)
+    except (OSError, subprocess.SubprocessError, TypeError):
+        pass
+    res, seen = [], set()
+    for d in dirs:
+        d = os.path.realpath(d) if d else None
+        if d and d not in seen:
+            seen.add(d)
+            s = stale_copy(d)
+            if s:
+                res.append(s)
+    return res
+
+
+def imported_ancestor(p):
+    """#86: the nearest ancestor of node `p` that is a migrated task ("paseo:task/<ws>/imported"), or None."""
+    for a in ancestors(p):
+        k = node_info(a)["key"] or ""
+        if k.startswith("paseo:task/") and k.endswith("/imported"):
+            return a
+
+
+def live_under_migrated(root):
+    """#86: (relative path, rows) of nodes under a migrated task ("paseo:task/<ws>/imported") that have rows by anyone but migrate-paseo."""
+    res = []
+    for p in node_paths(root):
+        if not imported_ancestor(p):
+            continue
+        try:
+            n = sum(1 for r in load_at(p)["rows"] if r.get("by") != "migrate-paseo" and r.get("type") != "node")
+        except Exception:
+            n = 0
+        if n:
+            res.append((os.path.relpath(p, root) if os.path.realpath(p) != os.path.realpath(root) else ".", n))
+    return res
 
 
 # ---------- the sync lock (SPEC, Two hosts) ----------
@@ -3853,6 +3960,11 @@ def cmd_doctor(a):
         res.append(level)
         out("%s %s" % (level, msg))
 
+    if getattr(a, "node", None):  # #86: is this one node under a migrated "reference only" task? Position only, no rows read.
+        n = os.path.realpath(os.path.expanduser(a.node))
+        im = imported_ancestor(n) if is_node_dir(n) else None
+        line("fail" if not is_node_dir(n) or im else "ok", "%s is not a node" % n if not is_node_dir(n) else "%s is under the migrated task %s (reference only; it needs a live task)" % (n, im) if im else "%s is not under a migrated task" % n)
+        sys.exit(1 if "fail" in res else 0)
     line("ok" if sys.version_info >= (3, 9) else "fail", "python %d.%d" % sys.version_info[:2])
     line("ok" if fts_ok() else "fail", "sqlite %s has FTS5" % sqlite3.sqlite_version if fts_ok() else "sqlite %s has no FTS5; the store and find --sessions need it (find --like falls back to a plain ranking); use a Python built with it" % (sqlite3.sqlite_version if sqlite3 else "is missing:"))
     store_checks(line)
@@ -3865,6 +3977,17 @@ def cmd_doctor(a):
             line("ok", "no task root here: per-node checks skipped (run in a task directory, or: awt doctor --dir <node>)")
         sys.exit(1 if "fail" in res else 0)
     line("ok", "task root " + ROOT)
+    o = other_ledger(ROOT, a.dir)
+    for s in stale_copies(ROOT, o):
+        line("fail", "./awt is %s, awt on PATH is %s (delete %s and run awt from PATH)" % (s[1], VERSION, s[0]))
+    if o:
+        line("warn", two_ledgers_msg(ROOT, o))
+        mine, theirs = ledger_span(ROOT), ledger_span(o)
+        both = sorted(b for b in set(mine) & set(theirs) if b and mine[b][0] <= theirs[b][1] and theirs[b][0] <= mine[b][1])
+        if both:
+            line("warn", "the same actor wrote both ledgers in overlapping periods: %s (%s and %s)" % (", ".join(both[:5]), ROOT, o))
+    for rel, n in live_under_migrated(ROOT):
+        line("warn", "%s has %d live rows under a migrated task (reference only); it needs a live task" % (rel, n))
     pr = P(".awt", ".probe-%d" % os.getpid())
     try:
         fd = os.open(pr, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o644)
@@ -6029,7 +6152,7 @@ def build():
     V(sp, "ref", [("target", T)], [(("--title",), dict(required=True)), (("--why",), T), (("--kind",), T), (("--no-access",), F)])
     V(sp, "capture", [("file", dict(nargs="?"))], [(("--from",), dict(required=True, dest="from_")), (("--title",), dict(required=True)), (("--ref",), T)])
     V(sp, "status", [("value", dict(choices=ENUM["status.status"]))])
-    V(sp, "doctor", opt=[(("--staged",), F)])
+    V(sp, "doctor", opt=[(("--staged",), F), (("--node",), T)])
     V(sp, "ingest", opt=[(("--source",), dict(choices=["claude", "pi", "opencode", "paseo", "ccusage", "all"], default="claude")), (("--hook",), F), (("--rebuild",), F), (("--stdin",), F), (("--event",), F)])
     V(sp, "ui", opt=[(("--port",), dict(type=int, default=8777)), (("--print-metadata",), F)])
     V(sp, "help")
@@ -6157,7 +6280,16 @@ def main(argv):
     if not ROOT:
         if a.verb == "doctor":
             return cmd_doctor(a)
-        die("no task found", "./awt init", 4)
+        die("no task found", "./awt init" if not (os.environ.get("AWT_DIR") or os.environ.get("AWT_BY")) else "use the awt_resume tool, or ask the person; an agent's node is $AWT_DIR when it is set (awt help agents), and awt init is for a task directory", 4)
+    if a.verb == "resume" or a.verb in WRITES:
+        o = other_ledger(ROOT, d)
+        if o:
+            warn(two_ledgers_msg(ROOT, o, "writing to" if a.verb in WRITES else "reading"))
+        if os.environ.get("AWT_BY") and not d and not os.environ.get("AWT_DIR"):
+            warn("agent without its node: writing to the cwd ledger %s; use the awt_resume tool, or ask the person" % ROOT)  # #73: a timed-out open
+        if a.verb == "resume":
+            for s in stale_copies(ROOT, o):
+                warn("%s is %s, awt on PATH is %s; the old copy hides newer rows (fix: awt doctor)" % (s[0], s[1], VERSION))
     globals()[("eff_" + a.eop) if a.verb == "effect" else ("cmd_" + a.verb)](a)
     if a.verb in WRITES or (a.verb == "effect" and a.eop != "show"):
         refresh_briefs(ROOT)

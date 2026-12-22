@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { awt, detached, parseJson, type AwtResult } from "./awt.js";
@@ -25,7 +25,29 @@ export class Tree {
   private duplicated = new Set<string>();
   private rootReady?: Promise<string>;
 
-  constructor(readonly cfg: AwtConfig, private readonly log: (message: string) => void = () => {}) {}
+  /** Agent key -> node path from the last run (AWT_NODES_FILE). A hint for `known()` only: `find` still checks the tree, so a duplicate or a moved node is never trusted. */
+  private persisted = new Map<string, string>();
+
+  constructor(readonly cfg: AwtConfig, private readonly log: (message: string) => void = () => {}) {
+    try {
+      for (const [k, v] of Object.entries(JSON.parse(readFileSync(cfg.nodesFile, "utf8")) as Record<string, unknown>)) if (typeof v === "string") this.persisted.set(k, v);
+    } catch {
+      /* none yet, or unreadable: a hint only */
+    }
+  }
+
+  private remember(entries: [string, string][]): void {
+    let changed = false;
+    for (const [k, v] of entries) if (k.startsWith("paseo:agent/") && this.persisted.get(k) !== v) (this.persisted.set(k, v), (changed = true));
+    if (!changed) return;
+    try {
+      const tmp = `${this.cfg.nodesFile}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.persisted)));
+      renameSync(tmp, this.cfg.nodesFile);
+    } catch (error) {
+      this.log(`awt plugin: could not save ${this.cfg.nodesFile}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 
   /** Creates the root once per process. Idempotent on disk. */
   root(): Promise<string> {
@@ -58,6 +80,7 @@ export class Tree {
     if (r.code !== 0 || parts[0] !== "init" || !parts[1]) throw new Error(`awt init ${kind} failed: ${r.stderr.trim().slice(0, 160)}`);
     const path = join(parent, parts[1]);
     this.keys.set(key, path);
+    this.remember([[key, path]]);
     return path;
   }
 
@@ -69,6 +92,12 @@ export class Tree {
       return undefined;
     }
     return path;
+  }
+
+  /** The node for `key` when it is already known, without any lookup: this process's cache, else the path saved by an earlier run if it is still on disk. */
+  known(key: string): string | null {
+    const saved = this.persisted.get(key);
+    return this.cached(key) ?? (saved && !this.duplicated.has(key) && existsSync(join(saved, ".awt")) ? saved : null);
   }
 
   /** Finds a node by key anywhere in the tree. A key carried by more than one node is an error: logged, and null. */
@@ -114,6 +143,7 @@ export class Tree {
     for (const k of dups) if (!this.duplicated.has(k)) this.log(`awt plugin: key ${k} is carried by more than one node; ignoring it`);
     this.duplicated = dups;
     for (const [k, path] of seen) if (!dups.has(k)) this.keys.set(k, path);
+    this.remember([...seen].filter(([k]) => !dups.has(k)));
     for (const k of dups) this.keys.delete(k);
   }
 

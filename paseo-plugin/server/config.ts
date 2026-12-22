@@ -28,6 +28,8 @@ export interface AwtConfig {
   projectsFile: string;
   /** The awt store (AWT_STORE, else `awt-store` beside the node tree's data dir): the pipe spools unsent events in its `ingest/` directory. */
   store: string;
+  /** Where the plugin keeps which node each agent has (a hint that survives a daemon restart; AWT_NODES_FILE, else a file beside the node tree's root directory). */
+  nodesFile: string;
   /** The environment every awt child runs in. */
   env: NodeJS.ProcessEnv;
 }
@@ -54,6 +56,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): AwtConfig {
     receiptBad: !["", "0", "off", "1", "on", "changes", "all", undefined].includes(env.AWT_RECEIPT),
     projectsFile: env.AWT_PASEO_PROJECTS || join(env.PASEO_HOME || join(env.HOME || homedir(), ".paseo"), "projects", "projects.json"),
     store: env.AWT_STORE || join(data, "awt-store"),
+    nodesFile: env.AWT_NODES_FILE || `${env.AWT_ROOT || join(data, "awt")}.agent-nodes.json`,
     env,
   };
 }
