@@ -296,7 +296,10 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     return tail;
   };
   /** Resolves when every detached job handed in so far (and any handed in meanwhile) has finished. */
-  const settled = async (): Promise<void> => { while (lanes.size) await Promise.all([...lanes.values()]); };
+  const settled = async (): Promise<void> => {
+    // Queued node creations (#73) count too: they outlive the hook that asked for them.
+    while (lanes.size || creating.size) await Promise.all([...lanes.values(), ...[...creating.values()].map((p) => p.catch(() => {}))]);
+  };
   /** After a reload withDir is empty; an agent that already has a node is still tracked. */
   const tracked = async (id: string): Promise<boolean> => {
     if (withDir.has(id)) return true;
@@ -765,6 +768,12 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     defer(`agent:${agent.id}`, "agent.archive.after", ctx, async (live) => {
       const model = await models.of(agent, live);
       await safe(log, "agent.archive.after", undefined, () => withModel(model, async () => {
+        // N1: a role node is closed only by its CURRENT holder's archive. A former holder (replaced seat) that is archived leaves the live replacement's node alone.
+        const held = (await tree.roleNodes(0)).find((n) => n.holders.includes(`paseo:agent/${agent.id}`));
+        if (held && holderId(held) !== agent.id) {
+          log(`awt plugin: agent ${agent.id} archived; it is a former holder of ${held.abs} (now ${holderId(held)}), so the node is left as it is`);
+          return;
+        }
         await tree.onNode(`paseo:agent/${agent.id}`, (node) => tree.setStatusDoneOrPaused(node));
       }));
     });

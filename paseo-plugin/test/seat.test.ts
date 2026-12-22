@@ -117,6 +117,18 @@ test("H1 a stale failed mark on the first holder does not let a third agent take
   assert.ok(r.logs.some((l: string) => /no longer holds/.test(l)), JSON.stringify(r.logs));
 });
 
+test("N1 archiving a former holder leaves the live replacement's node active and held by it", async () => {
+  const r = mk({}, WS);
+  const first = await dirOf(r, "seat_1", seat());
+  await fail(r, "seat_1");
+  assert.equal(await dirOf(r, "seat_2", seat("backend:G3", { "ens.replaces": "seat_1" })), first);
+  await archive(r, "seat_1");
+  assert.equal(r.rows(first, "status").at(-1).status, "active", "the node stays live");
+  const third = await dirOf(r, "seat_3", seat());
+  assert.notEqual(third, first, "seat_3 must not take seat_2's live node");
+  assert.equal(r.rows(first, "status").at(-1).status, "active");
+});
+
 test("H1b an agent that ran awt status done on itself while live is not gone", async () => {
   const r = mk({}, WS);
   const first = await dirOf(r, "seat_1", seat());

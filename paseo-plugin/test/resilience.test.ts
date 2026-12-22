@@ -66,7 +66,13 @@ for (const [name, script] of Object.entries(broken)) {
     const t0 = Date.now();
     const open = openReq("agt_1");
     const out = await r.call("agent.open.before", open);
-    assert.deepEqual(out, open.request);
+    if (name === "hang") {
+      // #73: out of time, the agent still gets its environment and the awt tools, but no node path.
+      assert.equal(out.env.AWT_BY, "agt_1");
+      assert.ok(out.env.AWT_MODEL);
+      assert.equal(out.env.AWT_DIR, undefined);
+      assert.ok(out.tools.some((t: any) => t.name === "awt_resume"));
+    } else assert.deepEqual(out, open.request);
     await r.call("workspace.create.after", { workspace: { id: "wks_1", projectId: "p", cwd: "/x", name: "n", archivedAt: null } });
     await r.call("agent.create.after", { agent: agentPayload("agt_1") });
     await r.call("agent.turn.before", { agent: agentPayload("agt_1"), turnId: "t" });
