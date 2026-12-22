@@ -188,7 +188,9 @@ test("C37 one deadline covers the whole open.before chain, not each awt call", a
   const r = mk({ AWT_BIN: bin, AWT_TIMEOUT_MS: "1200" }, WS);
   const t0 = Date.now();
   const req = openReq("agt_1");
-  assert.deepEqual(await r.call("agent.open.before", req), req.request); // every call works, the chain does not fit
+  const late = await r.call("agent.open.before", req); // every call works, the chain does not fit: the agent keeps AWT_BY and the tools (#73)
+  assert.equal(late.env.AWT_BY, "agt_1");
+  assert.ok(late.tools.some((t: any) => t.name === "awt_resume"));
   assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
   assert.ok(r.logs.some((l) => l.includes("exceeded")), r.logs.join("\n"));
 });
@@ -202,7 +204,8 @@ test("C41 open.before and create.before answer inside AWT_HOOK_MS when awt is sl
   try {
     const t0 = Date.now();
     const req = openReq("agt_1");
-    assert.deepEqual(await r.call("agent.open.before", req), req.request);
+    const late = await r.call("agent.open.before", req);
+    assert.equal(late.env.AWT_BY, "agt_1"); // #73: out of time, still its environment and tools
     assert.ok(Date.now() - t0 < 1500, `open took ${Date.now() - t0} ms`);
     const t1 = Date.now();
     const create = { request: { provider: "claude", cwd: "/tmp/parsekit", title: "t", env: {}, config: { provider: "claude", cwd: "/tmp/parsekit" } } };

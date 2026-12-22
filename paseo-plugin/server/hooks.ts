@@ -361,6 +361,12 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   /** Node creations in flight, by agent id; and the last one queued per workspace (#73). */
   const creating = new Map<string, Promise<string>>();
   const lane = new Map<string, Promise<unknown>>();
+  /** The last open.before work per agent, finished or not. */
+  const opening = new Map<string, Promise<void>>();
+  const settled = async (id: string) => {
+    await opening.get(id);
+    await creating.get(id)?.catch(() => {});
+  };
   /**
    * One creation per agent, one at a time per workspace, and it is not tied to the hook that asked: a hook that runs out of time
    * leaves the node to finish in the background (create.after or a later call joins it), instead of killing it half made.
@@ -437,7 +443,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     description: "Print the awt brief for this agent's node: goal, lineage, rules, state, open questions. Call it first.",
     input: z.object({}),
     async execute(_input, context) {
-      await creating.get(context.agent.id)?.catch(() => {}); // an open that timed out is still making the node
+      await settled(context.agent.id); // an open that timed out is still making the node
       const r = await tree.onNode(`paseo:agent/${context.agent.id}`, (node) => awt(cfg, node, ["resume"], context.agent.id));
       if (!r) return { text: "No awt node for this agent yet.", isError: true };
       return r.code === 0 ? { text: r.stdout } : { text: r.stderr || "awt resume failed", isError: true };
@@ -452,7 +458,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     input: z.object({ query: z.string().min(1), limit: z.number().int().positive().optional() }),
     async execute(input, context) {
       const fail = (m: string) => ({ text: `awt find failed: ${m.trim().split("\n")[0] || "no output"}`.slice(0, 300), isError: true });
-      await creating.get(context.agent.id)?.catch(() => {});
+      await settled(context.agent.id);
       const r = await tree.onNode(`paseo:agent/${context.agent.id}`, (node) =>
         awt(cfg, node, ["find", `--like=${input.query}`, ...(input.limit ? ["--limit", String(input.limit)] : [])], context.agent.id));
       if (!r) return fail("no awt node for this agent yet");
@@ -497,7 +503,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       log(`awt plugin: agent.open.before ${request.agentId} timed out; ${node ? "node ready" : "node still being made, no AWT_DIR"}`);
       return { ...request, env: envFor(node, modelNow), tools: toolsFor() };
     };
-    return within(cfg, ctx.signal, log, `agent.open.before ${request.agentId}`, request, async () => {
+    // The work starts at once and is registered, so an awt tool called after a timeout waits for it (it is not killed by the hook's deadline).
+    const body = async () => {
       // The node lookup (cached after the first, so no awt call on a reopen) and the snapshot read run side by side. A session that is
       // still being created has no snapshot to read; reopening one does, for at most OPEN_REFRESH_MS.
       const [model, found] = await Promise.all([
@@ -508,7 +515,10 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       const node = found ?? (await withModel(model, () => agentNode({ id: request.agentId, workspaceId: request.workspaceId, cwd: request.cwd, title: request.title, provider: request.provider, labels: request.labels }, ctx)));
       withDir.add(request.agentId);
       return { ...request, env: envFor(node, model), tools: toolsFor() };
-    }, cfg.hookMs, late);
+    };
+    const work = body();
+    opening.set(request.agentId, work.then(() => {}, () => {}));
+    return within(cfg, ctx.signal, log, `agent.open.before ${request.agentId}`, request, () => work, cfg.hookMs, late);
   }));
 
   add(server.addHook("agent.create.after", async ({ agent }, ctx) => {
