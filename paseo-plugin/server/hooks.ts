@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import type { PluginHookAgent, PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { awt, parseJson, withModel, withSignal } from "./awt.js";
+import { awt, detached, parseJson, withModel, withSignal } from "./awt.js";
 import type { AwtConfig } from "./config.js";
 import { readConfig } from "./config.js";
 import { COMPACTED_MARK, NUDGE, afterCompaction, withBlock } from "./prompt.js";
@@ -164,7 +164,7 @@ async function safe<T>(log: Log, what: string, fallback: T, fn: () => Promise<T>
  * One deadline for a whole waiting hook (`ms`, default `cfg.timeoutMs`; the hooks the daemon waits for pass `cfg.hookMs`; not per awt call). On expiry, or when the daemon cancels the hook,
  * the hook's own running awt children are killed and the request goes through unchanged at once. Work shared with other hooks (the tree scan) runs on.
  */
-async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: Log, what: string, fallback: T, fn: () => Promise<T>, ms: number = cfg.timeoutMs): Promise<T> {
+async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: Log, what: string, fallback: T, fn: () => Promise<T>, ms: number = cfg.timeoutMs, onTimeout?: () => T): Promise<T> {
   const ac = new AbortController();
   const cancel = () => ac.abort();
   signal?.addEventListener("abort", cancel, { once: true });
@@ -173,8 +173,16 @@ async function within<T>(cfg: AwtConfig, signal: AbortSignal | undefined, log: L
   const late = new Promise<T>((resolve) => {
     timer = setTimeout(() => {
       log(`awt plugin: ${what} exceeded ${ms} ms; continuing without awt`);
+      // `onTimeout` builds the answer from what the work had found when time ran out (#73: the agent keeps its environment).
+      // It runs before `cancel()`, whose abort event resolves the plain fallback first.
+      let answer = fallback;
+      try {
+        if (onTimeout) answer = onTimeout();
+      } catch {
+        /* the unchanged request */
+      }
+      resolve(answer);
       cancel();
-      resolve(fallback);
     }, ms);
     // A cancelled hook returns at once, also while it waits on work shared with other hooks (which is not killed).
     ac.signal.addEventListener("abort", () => resolve(fallback), { once: true });
@@ -349,7 +357,31 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     return node;
   };
 
-  const agentNode = async (agent: { id: string; workspaceId: string | null; cwd: string; title: string | null; provider?: string; parentAgentId?: string | null; labels?: Readonly<Record<string, string>> | null }, ctx?: PluginHookContext): Promise<string> => {
+  type AgentInfo = { id: string; workspaceId: string | null; cwd: string; title: string | null; provider?: string; parentAgentId?: string | null; labels?: Readonly<Record<string, string>> | null };
+  /** Node creations in flight, by agent id; and the last one queued per workspace (#73). */
+  const creating = new Map<string, Promise<string>>();
+  const lane = new Map<string, Promise<unknown>>();
+  /**
+   * One creation per agent, one at a time per workspace, and it is not tied to the hook that asked: a hook that runs out of time
+   * leaves the node to finish in the background (create.after or a later call joins it), instead of killing it half made.
+   */
+  const agentNode = (agent: AgentInfo, ctx?: PluginHookContext): Promise<string> => {
+    const running = creating.get(agent.id);
+    if (running) return running;
+    const laneKey = agent.workspaceId ?? `cwd:${agent.cwd}`;
+    // The caller's model (withModel) travels with the `.then` callback.
+    const run = (lane.get(laneKey) ?? Promise.resolve()).catch(() => {}).then(() => detached(() => makeAgentNode(agent, ctx)));
+    const mine = run.finally(() => {
+      if (creating.get(agent.id) === mine) creating.delete(agent.id);
+      if (lane.get(laneKey) === mine) lane.delete(laneKey);
+    });
+    creating.set(agent.id, mine);
+    lane.set(laneKey, mine);
+    mine.catch(() => {}); // a failure reaches the callers; an abandoned creation must not be an unhandled rejection
+    return mine;
+  };
+
+  const makeAgentNode = async (agent: AgentInfo, ctx?: PluginHookContext): Promise<string> => {
     const key = `paseo:agent/${agent.id}`;
     const existing = await tree.find(key);
     if (existing) return existing;
@@ -405,6 +437,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     description: "Print the awt brief for this agent's node: goal, lineage, rules, state, open questions. Call it first.",
     input: z.object({}),
     async execute(_input, context) {
+      await creating.get(context.agent.id)?.catch(() => {}); // an open that timed out is still making the node
       const r = await tree.onNode(`paseo:agent/${context.agent.id}`, (node) => awt(cfg, node, ["resume"], context.agent.id));
       if (!r) return { text: "No awt node for this agent yet.", isError: true };
       return r.code === 0 ? { text: r.stdout } : { text: r.stderr || "awt resume failed", isError: true };
@@ -419,6 +452,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     input: z.object({ query: z.string().min(1), limit: z.number().int().positive().optional() }),
     async execute(input, context) {
       const fail = (m: string) => ({ text: `awt find failed: ${m.trim().split("\n")[0] || "no output"}`.slice(0, 300), isError: true });
+      await creating.get(context.agent.id)?.catch(() => {});
       const r = await tree.onNode(`paseo:agent/${context.agent.id}`, (node) =>
         awt(cfg, node, ["find", `--like=${input.query}`, ...(input.limit ? ["--limit", String(input.limit)] : [])], context.agent.id));
       if (!r) return fail("no awt node for this agent yet");
@@ -452,19 +486,29 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     withDir.delete(request.agentId);
     const labelled = parentFromLabels(request.labels);
     if (labelled) parents.set(request.agentId, labelled);
-    return within(cfg, ctx.signal, log, "agent.open.before", request, async () => {
+    const key = `paseo:agent/${request.agentId}`;
+    let modelNow = `${request.provider}:default`;
+    const envFor = (node: string | null, model: string) => ({ ...request.env, ...(node ? { AWT_DIR: node } : {}), AWT_BY: request.agentId, AWT_MODEL: model, ...(cfg.related ? { AWT_RELATED: cfg.related } : {}), ...(cfg.recall ? { AWT_RECALL: cfg.recall } : {}), ...(cfg.recallScope ? { AWT_RECALL_SCOPE: cfg.recallScope } : {}) });
+    const toolsFor = () => [...request.tools.filter((t) => t.name !== "awt_resume" && t.name !== "awt_find"), awtResume, awtFind];
+    // #73: out of time, the agent still gets AWT_BY, AWT_MODEL, the node's path when it exists by now, and the awt tools (which find the node
+    // when they run). The node is finished in the background (agentNode is not tied to this hook), so it exists for the first awt call.
+    const late = () => {
+      const node = tree.known(key);
+      log(`awt plugin: agent.open.before ${request.agentId} timed out; ${node ? "node ready" : "node still being made, no AWT_DIR"}`);
+      return { ...request, env: envFor(node, modelNow), tools: toolsFor() };
+    };
+    return within(cfg, ctx.signal, log, `agent.open.before ${request.agentId}`, request, async () => {
       // The node lookup (cached after the first, so no awt call on a reopen) and the snapshot read run side by side. A session that is
       // still being created has no snapshot to read; reopening one does, for at most OPEN_REFRESH_MS.
-      const key = `paseo:agent/${request.agentId}`;
       const [model, found] = await Promise.all([
         models.of({ id: request.agentId, provider: request.provider, cwd: request.cwd, title: request.title }, ctx, request.reason !== "create", OPEN_REFRESH_MS),
         tree.find(key).catch(() => null),
       ]);
+      modelNow = model;
       const node = found ?? (await withModel(model, () => agentNode({ id: request.agentId, workspaceId: request.workspaceId, cwd: request.cwd, title: request.title, provider: request.provider, labels: request.labels }, ctx)));
       withDir.add(request.agentId);
-      const env = { ...request.env, AWT_DIR: node, AWT_BY: request.agentId, AWT_MODEL: model, ...(cfg.related ? { AWT_RELATED: cfg.related } : {}), ...(cfg.recall ? { AWT_RECALL: cfg.recall } : {}), ...(cfg.recallScope ? { AWT_RECALL_SCOPE: cfg.recallScope } : {}) };
-      return { ...request, env, tools: [...request.tools.filter((t) => t.name !== "awt_resume" && t.name !== "awt_find"), awtResume, awtFind] };
-    }, cfg.hookMs);
+      return { ...request, env: envFor(node, model), tools: toolsFor() };
+    }, cfg.hookMs, late);
   }));
 
   add(server.addHook("agent.create.after", async ({ agent }, ctx) => {

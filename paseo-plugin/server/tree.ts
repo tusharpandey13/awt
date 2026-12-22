@@ -71,6 +71,11 @@ export class Tree {
     return path;
   }
 
+  /** The node for `key` when it is already known, without any lookup. */
+  known(key: string): string | null {
+    return this.cached(key) ?? null;
+  }
+
   /** Finds a node by key anywhere in the tree. A key carried by more than one node is an error: logged, and null. */
   async find(key: string): Promise<string | null> {
     const cached = this.cached(key);

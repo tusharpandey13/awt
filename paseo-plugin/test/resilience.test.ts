@@ -215,6 +215,30 @@ test("C41 open.before and create.before answer inside AWT_HOOK_MS when awt is sl
   }
 });
 
+test("C73 three opens at once that time out still get AWT_BY, AWT_MODEL and the awt tools, and each ends with one node", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "awtslow73-"));
+  const bin = join(tmp, "slow-awt");
+  writeFileSync(bin, `#!/bin/sh\nsleep 0.4\nexec "${AWT}" "$@"\n`);
+  chmodSync(bin, 0o755);
+  const r = mk({ AWT_BIN: bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "300" }, WS);
+  const ids = ["agt_1", "agt_2", "agt_3"];
+  const outs = await Promise.all(ids.map((id) => r.call("agent.open.before", openReq(id))));
+  for (const [i, o] of outs.entries()) {
+    assert.equal(o.env.AWT_BY, ids[i]);
+    assert.ok(o.env.AWT_MODEL, "AWT_MODEL");
+    assert.ok(o.tools.some((t: any) => t.name === "awt_resume"), "awt_resume tool");
+  }
+  assert.ok(r.logs.some((l) => l.includes("agent.open.before agt_1") && l.includes("exceeded")), r.logs.join("\n")); // the session id is logged
+  // the first awt_resume waits for the node being made in the background, and succeeds
+  for (const [i, o] of outs.entries()) {
+    const tool = o.tools.find((t: any) => t.name === "awt_resume");
+    const res = await tool.execute({}, { agent: { id: ids[i] } });
+    assert.ok(!res.isError, res.text);
+    assert.doesNotMatch(res.text, /\.\/awt init/);
+  }
+  for (const id of ids) assert.equal(r.nodes().filter((n) => n.key === `paseo:agent/${id}`).length, 1, id);
+});
+
 test("C42 a reopen of a known agent runs no awt process", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "awtcount-"));
   const bin = join(tmp, "count-awt");
