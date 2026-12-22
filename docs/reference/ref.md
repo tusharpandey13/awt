@@ -3,7 +3,7 @@
 Record a link instead of copying its content.
 
 ```
-awt ref --title TITLE [--why WHY] [--kind KIND] [--no-access] TARGET
+awt ref [--title TITLE] [--why WHY] [--kind KIND] [--no-access] TARGET
 ```
 
 ## Arguments
@@ -16,9 +16,9 @@ awt ref --title TITLE [--why WHY] [--kind KIND] [--no-access] TARGET
 
 | Flag | Meaning |
 |---|---|
-| `--title TITLE` | short title (required) |
+| `--title TITLE` | short title (required, except for --kind handoff, which defaults to `handoff YYYY-MM-DD`) |
 | `--why WHY` | why it matters |
-| `--kind KIND` | override the guessed kind; `sync` declares the private git remote of a two-host tree (target: its URL) |
+| `--kind KIND` | override the guessed kind; `handoff` marks a seat's handoff for a respawn; `sync` declares the private git remote of a two-host tree (target: its URL) |
 | `--no-access` | mark a link the agent cannot open, so it asks a person to paste it |
 
 Global flags `--dir`, `--by` and `--model` work with every verb. Exit codes: 0 ok, 1 refused, 2 usage, 3 permissions, 4 no task or id.

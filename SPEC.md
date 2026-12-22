@@ -72,7 +72,7 @@ Ids: prefix plus 8 random hex characters (`d-7f3a9c21`). Prefixes: `d` decision,
 | `task` | `goal` 250, `done_means` 250 |
 | `status` | `status`: `active` `paused` `done` |
 | `state` | `scope` 40 (default `main`), `now` 700, `next` 300 |
-| `note` | `id`, `text` 280 |
+| `note` | `id`, `text` 280, `open` optional (`promise`, `work`, `wait`, `child`, `watch`), `closes` optional (the id of the open note this one closes; then `text` is the outcome) |
 | `decision` | `id`, `choice` 300, `why` 300, `supersedes` optional, `tags` optional list, each tag 40 |
 | `question` | `id`, `text` 400 |
 | `answer` | `ref` question id, `text` 400 |
@@ -97,11 +97,11 @@ Latest `state` per `scope` is current. Latest `task` row is the goal. Latest `st
 | `list [refs\|context\|docs\|outbox\|misc\|decisions\|questions\|effects\|notes\|state] [--all]`; `list --since ISO8601 [--down] --json` | Discoverability. No argument prints all sections. `--all` adds superseded docs and decisions, answered questions, all state history and terminal effects. `--since` (with `--json`, no section) prints the rows of every type at or after the timestamp; see Reading across nodes. |
 | `find <term>`, `find --like TEXT [--limit N]`, `find --like - --hook` | Case-insensitive literal search across event text and all text files in the root (excluding `.awt/`, `.git/`, `scratch/`, the `awt` script, binary files, and files over 2 MB). Prints `path:line: snippet`; event hits print `event:<id or type>: snippet`. Caps at 40 hits, then `+N more`. Exit 0 even with no hits. Does not follow symlinks. `--like` ranks related records instead; see Reading across nodes. `--sessions` (with a TERM) adds up to 40 message and tool-call hits from `store.db`, ranked by FTS5 bm25: `message:<session>#<seq> [role]: snippet` and `tool_call:<session>:<id> [tool]: snippet`; with no usable `store.db` it prints one line, `note: no store.db yet (run awt ingest); sessions not searched`. `--sessions` with `--like` is exit 2. `--like -` reads TEXT from stdin (the `prompt` string of a JSON object, else the raw text). `--hook` (only with `--like`, else exit 2) is the first-prompt recall: see Passive recall. |
 | `state --now T --next T [--scope S]` | Refuse if identical to the current state for that scope. |
-| `note T` | |
+| `note T [--open KIND] [--close N-ID]` | `--open` keeps the note open until closed; KIND is `promise`, `work`, `wait`, `child` or `watch` (else exit 2). The row carries `open: KIND`. `--close N-ID` writes a note whose text is the outcome and whose `closes` field is N-ID; it is refused when N-ID is not a note written with `--open`, or is already closed. The two flags together are exit 2. Open and close are flags of `note`, not new verbs (rule 8). `resume` lists open notes: see Resume brief. |
 | `decide CHOICE --why T [--supersedes ID] [--tag T]... [--related N]` | `--why` required. `--tag profile:X` is refused unless X is `light`, `build-heavy` or `media-device` (`fix:` names them): it overrides a project's placement class (see "Project profiles"). Refuse unknown `--supersedes` id, or one already superseded (fix names the current superseder). After the id line, prints up to N `related:` lines (default 3; see Reading across nodes). |
 | `ask T [--related N]` | After the id line, prints up to N `related:` lines, an answered question with its answer. |
 | `answer ID T` | Refuse unknown id or already answered. |
-| `ref TARGET --title T [--why T] [--kind K] [--no-access]` | Prefer this to copying. `--kind sync` declares the private git remote of a two-host tree (see "Two hosts"); the latest `ref` per target wins, so a later `ref` of the same target with another kind withdraws it. Infer `kind` from the target unless given: local directory containing `.git` gives `repo` (store absolute `path` and current `branch`); `slack.com` gives `slack`; `atlassian.net/wiki` or `confluence` gives `confluence`; `atlassian.net/browse`, `jira` host or `[A-Z]+-[0-9]+` alone gives `jira`; `/pull/` or `/merge_requests/` gives `pr`; other URL gives `link`; otherwise `other`. `--no-access` sets `access: none`, meaning the agent cannot read it and must ask a person to paste it. |
+| `ref TARGET [--title T] [--why T] [--kind K] [--no-access]` | Prefer this to copying. `--title` is required, except for `--kind handoff` (a seat's handoff for a respawn), whose default is `handoff YYYY-MM-DD` (UTC). `--kind sync` declares the private git remote of a two-host tree (see "Two hosts"); the latest `ref` per target wins, so a later `ref` of the same target with another kind withdraws it. Infer `kind` from the target unless given: local directory containing `.git` gives `repo` (store absolute `path` and current `branch`); `slack.com` gives `slack`; `atlassian.net/wiki` or `confluence` gives `confluence`; `atlassian.net/browse`, `jira` host or `[A-Z]+-[0-9]+` alone gives `jira`; `/pull/` or `/merge_requests/` gives `pr`; other URL gives `link`; otherwise `other`. `--no-access` sets `access: none`, meaning the agent cannot read it and must ask a person to paste it. |
 | `capture --from SRC --title T [--ref URL] [FILE]` | Stdin when FILE is absent or `-`. Writes `context/<YYYYMMDD>-<slug>.md` via temp file and `rename` (creating `context/` when the node has none, after the symlink check), with a header block of `source`, `title`, `captured`, `ref`. Slug is `[a-z0-9-]` only, max 50, with a numeric suffix on collision. Secret matches in the **body** are replaced with `[REDACTED:<pattern>]` and counted in the output; the capture is not refused. Same body sha as an earlier capture: return that path, exit 0, no new row. Refuse an empty body. |
 | `ui [--port N]` | Below. |
 | `status active\|paused\|done` | `done` is refused while any question is unanswered or any effect is `planned`, `begun` or `unknown`; the refusal lists them. |
@@ -167,7 +167,7 @@ A line is `<id> <kind> <age> <where>: <text>`: kind `decision`, `rule`, `questio
 
 ## Resume brief
 
-Sections in this order, each with a budget in one constants table. Total at most 4,400 chars (more for a tree node, see Node tree), tested at maximum fill, labels included. Empty sections are omitted. Truncate at a line boundary with `+N more: ./awt list <section>`.
+Sections in this order, each with a budget in one constants table. Total at most 4,400 chars (more for a tree node, see Node tree; the Open section below is outside this total), tested at maximum fill, labels included. Empty sections are omitted. Truncate at a line boundary with `+N more: ./awt list <section>`.
 
 | # | Section | Budget |
 |---|---|---|
@@ -178,6 +178,8 @@ Sections in this order, each with a budget in one constants table. Total at most
 | 5 | Changes since the newest state, not counting scope `auto` (the Paseo plugin's stand-in handoff) unless it is the only one: files in the root newer than it (count, up to 8 paths; excluding `.awt/`, `.git/`, `scratch/`), and for each `repo` ref on this host `git log` commit subjects since then plus a dirty count. No state yet: say so. Git failure: one degraded line. | 300 |
 | 6 | Current decisions: tag `rule` first, then newest, each cut to 120 chars | 800 |
 | 7 | One inventory line (counts of refs, no-access refs, context, docs, outbox, misc), quarantine count if nonzero, the pointer `./awt find --like "a sentence"`, `./awt list`, and one fixed `Rules:` line (declare sends, stop on a secret or an `unknown` effect, never fake `sent`/`dropped`; a reminder only, the code enforces) | 400 |
+
+**Open section.** After the Open questions section (and in the framed brief too) comes `## Open (N)`: one line `n-ID KIND: text` for every note written with `note --open` and not closed by `note --close`, newest first, text on one line. It has **no budget**: it is never cut and never prints `+N more`, so an open promise cannot drop out of a brief. Empty: omitted. `resume --json` carries the same rows as `open_notes`, and `node.role` and `node.parent`.
 
 Add one last line when the newest state is missing, and no `newest below` line was printed: `No handoff yet. Before stopping: ./awt state --now "..." --next "..."`.
 
@@ -452,7 +454,9 @@ New row type, written once at creation by `init`:
 
 | Type | Fields |
 |---|---|
-| `node` | `kind`, `name` 60, `key` optional 200, `run` optional 40 (child nodes) |
+| `node` | `kind`, `name` 60, `key` optional 200, `run` optional 40 (child nodes), `role` optional 60, `parent` optional 200 |
+
+`role` is the role the node holds (for a seat, its `ens.role` label); `parent` is a free label for who started the node, such as `paseo:agent/<id>`. It is not the directory parent defined above, which stays the filesystem. Both are written at creation only (`init --kind K --role R --parent P`; exit 2 without `--kind` or on a root), are not unique, and appear in `list nodes --json` as `role` and `parent` (null when absent). A node with a role also lists `holders` (the `paseo:agent/<id>` targets of refs written by `paseo-plugin`, oldest first), `holder` (the latest, else the node's key), `holder_ts`, and `status_by` / `status_ts` (who last set the status, and when), all computed in the same pass.
 
 The `node` row is the first row of the log. A later `node` row is quarantined. Older `awt` copies quarantine it as an unknown type and `doctor` warns; nothing else changes for them.
 
@@ -460,7 +464,7 @@ The `node` row is the first row of the log. A later `node` row is quarantined. O
 
 ### Creating nodes
 
-`init --kind root|project|workspace|task|agent [--name N] [--key K] [--goal T --done T]`
+`init --kind root|project|workspace|task|agent [--name N] [--key K] [--role R] [--parent P] [--goal T --done T]`
 
 - Without `--kind`, `init` is unchanged. `--name` and `--key` need `--kind` (exit 2 otherwise).
 - `init` never converts: on a directory whose first row is a `node` row it refuses unless `--kind` equals that node's kind (re-running `--kind root` on a root is a no-op); plain `init` on a tree node is refused. `--kind root` is refused on a directory that has records but no `node` row (a root needs a directory without records).
@@ -570,6 +574,8 @@ Paseo 0.15.4's hook payloads carry no plugin metadata, no `background` flag, and
 | none | `task` `main`, created with the workspace | `paseo:task/<workspace id>/main` |
 | Agent | `agent` node under the workspace's current task | `paseo:agent/<id>` |
 | Subagent | `agent` node under the parent agent's node when the parent is known at open time (from `request.labels`); otherwise under the task, with a `note` and a `ref kind=node` to the parent added at `agent.create.after` (both written with `by` `paseo-plugin`, so a subagent's receipt does not count them) | `paseo:agent/<id>` |
+
+**Role and replace-onto-node.** Only a **seat** has a role on its node: an agent labelled `ens.state=awt`, with an `ens/lineage` label and a seat role (`kind:name`, such as `backend:G3`; a bare `backend`, `worker` or `lead` is not one). Such an agent's node gets `role` set to its `ens.role`, and `parent` set to `paseo:agent/<parent id>` when it has a parent. Any other agent, including one with a bare `ens.role`, gets the node it got before roles existed. A later seat with the same role is opened **onto the existing node** (same `AWT_DIR`, so its Open section, state and decisions carry over) when the node's **current holder** is gone: the node's status is `done` or `paused`, set by the plugin's archive hook (`status_by` is `paseo-plugin`; an agent that set it on itself does not count) and newer than the holder's ref. The holder is the agent of the latest `paseo:agent/<id>` ref the plugin wrote on the node. With several such nodes the one with the newest state wins. A failed turn alone never counts; it counts only when a lead names the node with `ens.replaces=<old agent id>` and that agent is the node's current holder. The takeover is one claim (an exclusive `mkdir` under the node's `.awt/claims/`, named for the holder being replaced), so only one agent takes a node; then the plugin writes a `ref paseo:agent/<new id>` (by `paseo-plugin`), sets the status back to `active` and notes the takeover. Only refs written by the plugin make an agent find a role node; any other ref is ignored. The whole decision uses the one `awt list nodes --all --json` scan the open already made (role rows carry `holders`, `holder`, `holder_ts`, `status_by`, `status_ts`). **Refused** (the agent gets a node of its own, with a line in the plugin log) when the node's `role` differs, when the holder is live, when the node is not the named holder's, or when another agent holds the claim. **Install order:** the awt CLI first, the plugin second; with an older CLI the plugin makes seat nodes without a role and logs that the CLI is too old.
 
 The current task of a workspace is the latest `state` row with scope `current-task` on the workspace node, whose `now` is a task key. With no such row it is `main`. A person sets it with `awt state --scope current-task --now <task key> --next -`; a later `/task` command can do the same.
 

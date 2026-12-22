@@ -3,7 +3,7 @@
 Create a task directory, or a node of the tree with --kind.
 
 ```
-awt init [--goal GOAL] [--done DONE] [--kind KIND] [--name NAME] [--key KEY] [--child CHILD] [--hooks HOOKS] [--uninstall]
+awt init [--goal GOAL] [--done DONE] [--kind KIND] [--name NAME] [--key KEY] [--child CHILD] [--role ROLE] [--parent PARENT] [--hooks HOOKS] [--uninstall]
 ```
 
 ## Flags
@@ -16,6 +16,8 @@ awt init [--goal GOAL] [--done DONE] [--kind KIND] [--name NAME] [--key KEY] [--
 | `--name NAME` | directory name of the new node |
 | `--key KEY` | stable key of the new node, such as paseo:agent/ID |
 | `--child CHILD` | make (or find) the child node agents/RUN_KEY for a subagent you launch, and print its AWT_DIR and AWT_BY (lowercase letters, digits, -; at most 40) |
+| `--role ROLE` | with --kind: the role this node holds, such as the seat's ens.role (60 characters); a replacement agent with the same role can take the node over |
+| `--parent PARENT` | with --kind: who started this node, a free label such as paseo:agent/ID (200 characters); not the directory parent |
 | `--hooks HOOKS` | person only, ask first: install the context hooks (after compaction and /clear, and at the first prompt on claude and pi) for claude, codex, opencode, pi or all (edits that provider's own config) |
 | `--uninstall` | with --hooks: remove the hook again |
 

@@ -54,7 +54,7 @@ export interface Rig {
   /** A new plugin process on the same tree: empty caches. */
   restart(): void;
   awt(dir: string, ...args: string[]): string;
-  nodes(): { path: string; kind: string; name: string; key: string | null; status: string }[];
+  nodes(): any[];
   rows(node: string, type?: string): any[];
   cleanup(): void;
 }

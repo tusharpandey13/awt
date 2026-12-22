@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -8,7 +8,7 @@ import { awt, detached, parseJson, withModel, withSignal } from "./awt.js";
 import type { AwtConfig } from "./config.js";
 import { readConfig } from "./config.js";
 import { COMPACTED_MARK, NUDGE, afterCompaction, withBlock } from "./prompt.js";
-import { Tree, clean, cut } from "./tree.js";
+import { Tree, clean, cut, type RoleNode } from "./tree.js";
 import { readProjects } from "./projects.js";
 import { readReceipt } from "./receipt.js";
 import { Pipe } from "./pipe.js";
@@ -97,6 +97,14 @@ type Log = (message: string) => void;
 
 /** Paseo records a subagent's parent only as this label in 0.15.4; `parentAgentId` is absent there. */
 const PARENT_LABEL = "paseo.parent-agent-id";
+/** The seat's role (ens), and the optional id of the agent a new one replaces. */
+const ROLE_LABEL = "ens.role";
+const REPLACES_LABEL = "ens.replaces";
+/** Enrolment (`ens.state=awt`) and the seat lineage label: both are needed for a seat (SPEC 4.1, 11.4). */
+const STATE_LABEL = "ens.state";
+const LINEAGE_LABEL = "ens/lineage";
+/** A seat role is `kind:name`, such as `backend:G3` or `leader:platform`; a bare `backend`, `worker` or `lead` is not one. */
+const SEAT_ROLE = /^[a-z][a-z0-9-]*:[^\s:][^\s]*$/i;
 const parentFromLabels = (labels?: Readonly<Record<string, string>> | null): string | null => labels?.[PARENT_LABEL] || null;
 
 /** Resolve a path through symlinks even when its tail does not exist yet (a file about to be written). */
@@ -416,17 +424,107 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     return mine;
   };
 
+  /** Agents whose last turn failed (kept outside the deferred job). Only ever consulted for the node's CURRENT holder, and only when `ens.replaces` names it. */
+  const failed = new Set<string>();
+  const holderId = (n: RoleNode): string | null => (n.holder ?? n.key)?.replace(/^paseo:agent\//, "") ?? null;
+  /**
+   * Is the node's current holder gone? Archived: the plugin's own archive hook set the node done or paused (the row's `status_by` is
+   * `paseo-plugin`; an agent that ran `awt status done` on itself is not gone). In error: only the holder's last turn counts, and only
+   * when a lead asked for this node by name (`explicit`), never a stale mark on an earlier holder.
+   */
+  const isGone = (n: RoleNode, explicit: boolean): boolean => {
+    const h = holderId(n);
+    // The status must be newer than the holder's ref: a takeover writes the new holder's ref first, so a half-finished one is not gone either.
+    if ((n.status === "done" || n.status === "paused") && n.status_by === "paseo-plugin" && (n.status_ts ?? "") >= (n.holder_ts ?? "")) return true;
+    return explicit && !!h && failed.has(h);
+  };
+
+  /**
+   * A seat is an agent that is enrolled (`ens.state=awt`), has a seat lineage and holds a seat role (`backend:G3`, `leader:<name>`).
+   * Only a seat gets a role on its node and may replace onto one (SPEC 3.1, 4.3, 11.4). Any other label set, such as the bare
+   * `ens.role=backend` or `worker` of today, is not a seat and behaves as it did before roles existed (SPEC E9).
+   */
+  const seatRole = (labels?: Readonly<Record<string, string>> | null): string | null => {
+    const role = labels?.[ROLE_LABEL]?.trim();
+    return role && SEAT_ROLE.test(role) && labels?.[STATE_LABEL]?.trim() === "awt" && !!labels?.[LINEAGE_LABEL]?.trim() ? role : null;
+  };
+
+  /**
+   * Replace-onto-node (awt #54, SPEC 3.1, 11.4). A new seat whose role equals the role of a node whose current holder is gone is opened
+   * onto that node, so the state outlives the agent id. `ens.replaces=<old agent id>` names the node explicitly. One awt scan, already
+   * made by the caller's lookup, supplies every candidate (the holder is computed by awt in that pass). Only one agent can take a node:
+   * the takeover is a claim, an exclusive mkdir named for the holder being replaced. Returns the node, or null when the agent gets a
+   * node of its own.
+   */
+  const adoptByRole = async (agent: { id: string; labels?: Readonly<Record<string, string>> | null }, key: string): Promise<string | null> => {
+    const role = seatRole(agent.labels);
+    if (!role) return null;
+    const replaces = agent.labels?.[REPLACES_LABEL]?.trim();
+    const nodes = await tree.roleNodes();
+    let held: RoleNode | undefined;
+    if (replaces) {
+      held = nodes.find((n) => n.holders.includes(`paseo:agent/${replaces}`));
+      if (!held || held.role !== role) {
+        log(`awt plugin: agent ${agent.id} (ens.role ${role}) may not take over the node of ${replaces}; its role is ${held?.role ?? "none"}; opening a node of its own`);
+        return null;
+      }
+      if (holderId(held) !== replaces) {
+        log(`awt plugin: agent ${agent.id} asked to replace ${replaces}, which no longer holds ${held.abs}; opening a node of its own`);
+        return null;
+      }
+    } else {
+      held = nodes.filter((n) => n.role === role && isGone(n, false)).sort((a, b) => (b.state_ts ?? "").localeCompare(a.state_ts ?? ""))[0];
+    }
+    if (!held) return null;
+    if (!isGone(held, !!replaces)) {
+      log(`awt plugin: agent ${agent.id} asked for ${held.abs} but its holder is still live; opening a node of its own`);
+      return null;
+    }
+    const claim = join(held.abs, ".awt", "claims", `takeover-${sha(holderId(held) ?? "none")}`);
+    try {
+      mkdirSync(dirname(claim), { recursive: true });
+      mkdirSync(claim);
+      writeFileSync(join(claim, "by"), agent.id);
+    } catch (error) {
+      let mine = false;
+      try {
+        mine = readFileSync(join(claim, "by"), "utf8") === agent.id; // this agent's own earlier attempt that did not finish
+      } catch {
+        /* unreadable: not mine */
+      }
+      if (!mine) {
+        log(`awt plugin: agent ${agent.id} lost the takeover of ${held.abs} (${error instanceof Error ? error.message : String(error)}); opening a node of its own`);
+        return null;
+      }
+    }
+    const ref = await awt(cfg, held.abs, ["ref", key, "--title", cut(`${role} (replacement)`, 120)]);
+    if (ref.code !== 0) {
+      log(`awt plugin: takeover of ${held.abs} by ${agent.id} failed at the ref (${ref.stderr.trim().slice(0, 160)}); opening a node of its own`);
+      rmSync(claim, { recursive: true, force: true });
+      return null;
+    }
+    tree.alias(key, held.abs);
+    for (const args of [["status", "active"], ["note", `replaced onto this node by agent ${agent.id} (role ${held.role}; before: ${holderId(held) ?? "unknown"})`]]) {
+      const r = await awt(cfg, held.abs, args, args[0] === "status" ? agent.id : "paseo-plugin");
+      if (r.code !== 0) log(`awt plugin: takeover of ${held.abs}: awt ${args[0]} failed (${r.stderr.trim().slice(0, 160)})`);
+    }
+    return held.abs;
+  };
+
   const makeAgentNode = async (agent: AgentInfo, ctx?: PluginHookContext): Promise<string> => {
     const key = `paseo:agent/${agent.id}`;
-    const existing = await tree.find(key);
+    const existing = await tree.find(key, 5000); // the open hook's lookup just scanned: no second scan
     if (existing) return existing;
     if (tree.isDuplicate(key)) throw new Error(`key ${key} is carried by more than one node`);
+    const adopted = await adoptByRole(agent, key);
+    if (adopted) return adopted;
     const ws = await workspaceNode(agent.workspaceId, agent.cwd, ctx);
     const parentId = parentOf(agent);
     let parent: string | null = parentId ? await tree.find(`paseo:agent/${parentId}`) : null;
     parent ??= await taskFor(ws.node, ws.part);
     const title = (agent.title ?? "").trim() || `agent-${short(agent.id)}`;
-    const node = await tree.ensure(parent, "agent", title, key, { goal: title, done: "agent work recorded", fallback: `agent-${short(agent.id)}` });
+    const role = seatRole(agent.labels); // a bare ens.role (backend, worker) is not a seat: its node is made as before
+    const node = await tree.ensure(parent, "agent", title, key, { goal: title, done: "agent work recorded", fallback: `agent-${short(agent.id)}`, ...(role ? { role } : {}), ...(role && parentId ? { parent: `paseo:agent/${parentId}` } : {}) });
     await tree.ensureRefs(node, [{ target: key, title, why: agent.provider }]);
     return node;
   };
@@ -581,6 +679,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     const started = turnStart.get(agent.id);
     turnStart.delete(agent.id);
     const endedMs = Date.now(); // the turn's end, not the time its job gets to run
+    if (outcome.kind === "failed") failed.add(agent.id); // synchronous bookkeeping, outside the deferred job
+    else failed.delete(agent.id);
     // Returns at once; the work below runs detached, in order per agent (see `defer`).
     defer(`agent:${agent.id}`, "agent.turn.after", hookCtx, async (ctx) => {
     const model = await models.of(agent, ctx); // re-read every turn: a model switch shows in the writes that follow

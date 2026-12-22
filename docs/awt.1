@@ -24,7 +24,7 @@ print the version
 .SS init
 Create a task directory, or a node of the tree with \-\-kind.
 .PP
-.B awt init [\-\-goal GOAL] [\-\-done DONE] [\-\-kind KIND] [\-\-name NAME] [\-\-key KEY] [\-\-child CHILD] [\-\-hooks HOOKS] [\-\-uninstall]
+.B awt init [\-\-goal GOAL] [\-\-done DONE] [\-\-kind KIND] [\-\-name NAME] [\-\-key KEY] [\-\-child CHILD] [\-\-role ROLE] [\-\-parent PARENT] [\-\-hooks HOOKS] [\-\-uninstall]
 .TP
 .B \-\-goal GOAL
 what this task is for (250 characters)
@@ -43,6 +43,12 @@ stable key of the new node, such as paseo:agent/ID
 .TP
 .B \-\-child CHILD
 make (or find) the child node agents/RUN_KEY for a subagent you launch, and print its AWT_DIR and AWT_BY (lowercase letters, digits, \-; at most 40)
+.TP
+.B \-\-role ROLE
+with \-\-kind: the role this node holds, such as the seat's ens.role (60 characters); a replacement agent with the same role can take the node over
+.TP
+.B \-\-parent PARENT
+with \-\-kind: who started this node, a free label such as paseo:agent/ID (200 characters); not the directory parent
 .TP
 .B \-\-hooks HOOKS
 person only, ask first: install the context hooks (after compaction and /clear, and at the first prompt on claude and pi) for claude, codex, opencode, pi or all (edits that provider's own config)
@@ -128,10 +134,16 @@ name of a sub\-unit of work
 .SS note
 Record a small fact for later.
 .PP
-.B awt note TEXT
+.B awt note [\-\-open OPEN] [\-\-close CLOSE] TEXT
 .TP
 .B TEXT
-the fact
+the fact, or with \-\-close the outcome
+.TP
+.B \-\-open OPEN
+keep the note open until closed: promise, work, wait, child or watch; awt resume lists open notes, newest first, and never cuts them
+.TP
+.B \-\-close CLOSE
+close the open note with this id; the text is its outcome
 .SS decide
 Record a choice and its reason.
 .PP
@@ -174,19 +186,19 @@ the answer
 .SS ref
 Record a link instead of copying its content.
 .PP
-.B awt ref \-\-title TITLE [\-\-why WHY] [\-\-kind KIND] [\-\-no\-access] TARGET
+.B awt ref [\-\-title TITLE] [\-\-why WHY] [\-\-kind KIND] [\-\-no\-access] TARGET
 .TP
 .B TARGET
 URL or path; tool\-call:ID links a child node to the call that launched it
 .TP
 .B \-\-title TITLE
-short title (required)
+short title (required, except for \-\-kind handoff, which defaults to `handoff YYYY\-MM\-DD`)
 .TP
 .B \-\-why WHY
 why it matters
 .TP
 .B \-\-kind KIND
-override the guessed kind; `sync` declares the private git remote of a two\-host tree (target: its URL)
+override the guessed kind; `handoff` marks a seat's handoff for a respawn; `sync` declares the private git remote of a two\-host tree (target: its URL)
 .TP
 .B \-\-no\-access
 mark a link the agent cannot open, so it asks a person to paste it
