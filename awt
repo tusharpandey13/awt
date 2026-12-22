@@ -521,6 +521,68 @@ def find_root(explicit=None):
         d = os.path.dirname(d)
 
 
+# ---------- one true ledger (#84 two ledgers, #75 stale ./awt, #86 live writes under a migrated task) ----------
+def other_ledger(root, explicit):
+    """#84: the ledger the cwd reaches when `root` came from --dir or AWT_DIR and is somewhere else; None when they agree or are one tree."""
+    if not (root and (explicit or os.environ.get("AWT_DIR"))):
+        return None
+    d = cwd()
+    while d and not os.path.isdir(os.path.join(d, ".awt")):
+        if os.path.dirname(d) == d:
+            return None
+        d = os.path.dirname(d)
+    r = os.path.realpath(root)
+    if not d or d == r or d.startswith(r + os.sep) or r.startswith(d + os.sep):
+        return None
+    return d
+
+
+def ledger_span(path):
+    """(by -> (first ts, last ts)) of a ledger's rows; {} when it cannot be read."""
+    span = {}
+    try:
+        for r in load_at(path)["rows"]:
+            lo, hi = span.get(r.get("by"), (r["ts"], r["ts"]))
+            span[r.get("by")] = (min(lo, r["ts"]), max(hi, r["ts"]))
+    except Exception:
+        return {}
+    return span
+
+
+def two_ledgers_msg(root, other, verb="reading"):
+    last = max((hi for _, hi in ledger_span(other).values()), default=None)
+    return "cwd has its own ledger %s (last write %s); %s AWT_DIR %s" % (other, last[:10] if last else "none", verb, root)
+
+
+def stale_copy(root):
+    """#75: (path, version) of a ./awt beside `root` that is older than the running awt; None when there is none or it is this file."""
+    p = os.path.join(root, "awt")
+    try:
+        if not os.path.isfile(p) or os.path.realpath(p) == os.path.realpath(__file__):
+            return None
+        with open(p, "rb") as g:
+            m = re.search(r'^VERSION\s*=\s*"([^"]+)"', g.read(65536).decode("utf-8", "replace"), re.M)
+    except OSError:
+        return None
+    vt = lambda s: tuple(int(x) for x in re.findall(r"\d+", s)[:3])
+    return (p, m.group(1)) if m and vt(m.group(1)) < vt(VERSION) else None
+
+
+def live_under_migrated(root):
+    """#86: (relative path, rows) of nodes under a migrated task ("paseo:task/<ws>/imported") that have rows by anyone but migrate-paseo."""
+    res = []
+    for p in node_paths(root):
+        if not any((node_info(a)["key"] or "").startswith("paseo:task/") and (node_info(a)["key"] or "").endswith("/imported") for a in ancestors(p)):
+            continue
+        try:
+            n = sum(1 for r in load_at(p)["rows"] if r.get("by") != "migrate-paseo" and r.get("type") != "node")
+        except Exception:
+            n = 0
+        if n:
+            res.append((os.path.relpath(p, root) if os.path.realpath(p) != os.path.realpath(root) else ".", n))
+    return res
+
+
 # ---------- the sync lock (SPEC, Two hosts) ----------
 SYNC = None        # None: not taken yet; an fd: held shared to exit; False: gave up waiting (HS11)
 SYNC_BUSY = False  # taking it: tree_top() reads node_info(), which must not recurse
@@ -3865,6 +3927,18 @@ def cmd_doctor(a):
             line("ok", "no task root here: per-node checks skipped (run in a task directory, or: awt doctor --dir <node>)")
         sys.exit(1 if "fail" in res else 0)
     line("ok", "task root " + ROOT)
+    s = stale_copy(ROOT)
+    if s:
+        line("fail", "./awt is %s, awt on PATH is %s (delete the copy and run awt from PATH)" % (s[1], VERSION))
+    o = other_ledger(ROOT, a.dir)
+    if o:
+        line("warn", two_ledgers_msg(ROOT, o))
+        mine, theirs = ledger_span(ROOT), ledger_span(o)
+        both = sorted(b for b in set(mine) & set(theirs) if b and mine[b][0] <= theirs[b][1] and theirs[b][0] <= mine[b][1])
+        if both:
+            line("warn", "the same actor wrote both ledgers in overlapping periods: %s (%s and %s)" % (", ".join(both[:5]), ROOT, o))
+    for rel, n in live_under_migrated(ROOT):
+        line("warn", "%s has %d live rows under a migrated task (reference only); it needs a live task" % (rel, n))
     pr = P(".awt", ".probe-%d" % os.getpid())
     try:
         fd = os.open(pr, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o644)
@@ -6157,7 +6231,15 @@ def main(argv):
     if not ROOT:
         if a.verb == "doctor":
             return cmd_doctor(a)
-        die("no task found", "./awt init", 4)
+        die("no task found", "./awt init" if not os.environ.get("AWT_DIR") and os.path.isfile(os.path.join(cwd() or "", "awt")) else "ask the person; an agent's node is $AWT_DIR (awt help agents), and awt init is for a task directory", 4)
+    if a.verb == "resume" or a.verb in WRITES:
+        o = other_ledger(ROOT, d)
+        if o:
+            warn(two_ledgers_msg(ROOT, o, "writing to" if a.verb in WRITES else "reading"))
+        if a.verb == "resume":
+            s = stale_copy(ROOT)
+            if s:
+                warn("./awt is %s, awt on PATH is %s; the old copy hides newer rows (fix: awt doctor)" % (s[1], VERSION))
     globals()[("eff_" + a.eop) if a.verb == "effect" else ("cmd_" + a.verb)](a)
     if a.verb in WRITES or (a.verb == "effect" and a.eop != "show"):
         refresh_briefs(ROOT)
