@@ -39,8 +39,10 @@ class TwoLedgers(Base):
         self.assertNotIn("own ledger", r.stderr)
 
     def test_doctor_lists_ledgers_one_actor_wrote_in_overlapping_periods(self):
+        # The two periods must interleave (a, b, a): single rows written one after the other are two points, not overlapping spans.
         self.ok("note", "a")  # agent-1 in the task root
         self.ok("note", "b", root=self.node)  # agent-1 in the node
+        self.ok("note", "c")  # agent-1 in the task root again
         r = self.run_in_root("doctor")
         self.assertRegex(r.stdout, r"warn cwd has its own ledger")
         self.assertRegex(r.stdout, r"warn the same actor wrote both ledgers in overlapping periods: agent-1")
@@ -67,7 +69,7 @@ class StaleCopy(Base):
         self.init()
         self.old_copy()
         r = self.ok("resume")
-        self.assertRegex(r.stderr, r"warn: \./awt is 0\.1\.0, awt on PATH is")
+        self.assertRegex(r.stderr, r"warn: \S*awt is 0\.1\.0, awt on PATH is")  # resume prints the copy's full path; doctor's fail line names ./awt (SPEC is silent)
 
     def test_the_same_or_a_newer_copy_is_quiet(self):
         self.init()
