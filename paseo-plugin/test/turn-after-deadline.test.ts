@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, afterEach } from "node:test";
-import { chmodSync, existsSync, mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentPayload, AWT, openReq, rig, type Rig } from "./harness.js";
@@ -24,7 +24,7 @@ function slowAwt(secs: number, once = false) {
   // `once`: only the first call after `slow()` is slow; the flag is consumed.
   writeFileSync(bin, `#!/bin/sh\n[ -e "${flag}" ] && { ${once ? `rm -f "${flag}"; ` : ""}sleep ${secs}; }\nexec "${AWT}" "$@"\n`);
   chmodSync(bin, 0o755);
-  return { bin, slow: () => writeFileSync(flag, ""), fast: () => existsSync(flag) && unlinkSync(flag) };
+  return { bin, slow: () => writeFileSync(flag, ""), fast: () => existsSync(flag) && unlinkSync(flag), taken: () => !existsSync(flag) };
 }
 
 const timed = async <T>(p: Promise<T>): Promise<[T, number]> => {
@@ -104,21 +104,90 @@ test("C44 a resume burst: 16 agents' creates and turns at once with a slow awt, 
   assert.equal(r.nodes().filter((n) => n.kind === "agent").length, 16);
 });
 
-test("C43 two turns handed in back to back keep their order: handoff, then receipt, turn by turn", async () => {
-  const r = mk({}, WS);
-  const open = await r.call("agent.open.before", openReq("agt_1"));
-  const dir = open.env.AWT_DIR as string;
+test("C43 a turn handed in behind a slow earlier turn waits for it: the receipts land in turn order", async () => {
+  // Turn 1's job is slow (its first awt call takes 3 s); turn 2 is handed in at once. Jobs run one after the other per agent, so turn 2's quick
+  // job must not overtake turn 1's. (The old inline hooks were ordered because each hook awaited its work, so this cannot fail on 55f3d93 without
+  // the lane: it guards the lane itself, which is new.)
+  const s = slowAwt(3, true);
+  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "20000" }, WS);
+  const dir = (await r.call("agent.open.before", openReq("agt_1"))).env.AWT_DIR as string;
   const agent = agentPayload("agt_1");
-  for (const n of [1, 2, 3]) {
-    r.said.set("agt_1", Array.from({ length: n }, (_, i) => `reply ${i + 1}`));
-    await r.callNow("agent.turn.before", { agent, turnId: `t${n}` });
-    r.awt(dir, "note", `note ${n}`);
-    const [, ms] = await timed(r.callNow("agent.turn.after", { agent, turnId: `t${n}`, outcome: completed, timeline: [] }));
-    assert.ok(ms < 500, `turn.after took ${ms} ms`);
-  }
+  r.said.set("agt_1", ["reply"]);
+  await r.callNow("agent.turn.before", { agent, turnId: "t1" });
+  r.awt(dir, "note", "note 1");
+  s.slow();
+  await r.callNow("agent.turn.after", { agent, turnId: "t1", outcome: completed, timeline: [] });
+  await r.callNow("agent.turn.before", { agent, turnId: "t2" });
+  r.awt(dir, "note", "note 2");
+  await r.callNow("agent.turn.after", { agent, turnId: "t2", outcome: completed, timeline: [] });
+  assert.equal(r.appended.length, 0, "turn 2's job did not run ahead of turn 1's");
   await r.settled();
-  assert.deepEqual(r.appended.map((a) => a.item.id), ["awt-receipt.t1", "awt-receipt.t2", "awt-receipt.t3"]);
-  assert.match(r.rows(dir, "state").at(-1)!.now, /reply 3$/);
+  assert.deepEqual(r.appended.map((a) => a.item.id), ["awt-receipt.t1", "awt-receipt.t2"]);
+});
+
+test("C45 a resend warning is not queued behind the agent's earlier jobs", async () => {
+  // The agent's lane is busy with a slow turn job (3 s). The permission request's detect step has its own lane, so the warning lands while it is
+  // still busy; behind the lane (55f3d93) it landed only after the 3 s.
+  const s = slowAwt(3, true);
+  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "20000" }, WS);
+  const dir = (await r.call("agent.open.before", openReq("agt_1"))).env.AWT_DIR as string;
+  const agent = agentPayload("agt_1");
+  const cmd = "gh pr comment 12 --body-file b.md";
+  const ask = (id: string) => ({ agent, request: { id, provider: "claude", name: "Bash", kind: "tool", title: cmd, detail: { type: "shell", command: cmd, cwd: "/tmp/parsekit" } } });
+  await r.call("agent.permission.before", ask("perm-1"));
+  r.items.set("agt_1", [{ type: "tool_call", id: "i-c1", callId: "c1", name: "Bash", status: "completed", error: null, detail: { type: "shell", command: cmd, cwd: "/tmp/parsekit", exitCode: 0 } }]);
+  await r.call("agent.turn.before", { agent, turnId: "t1" });
+  await r.call("agent.turn.after", { agent, turnId: "t1", outcome: completed, timeline: [] }); // the first send is now settled
+  r.appended.length = 0;
+  await r.callNow("agent.turn.before", { agent, turnId: "t2" });
+  s.slow();
+  await r.callNow("agent.turn.after", { agent, turnId: "t2", outcome: completed, timeline: [] }); // its job holds the lane for 3 s
+  while (!s.taken()) await new Promise((x) => setTimeout(x, 20)); // the turn job's awt call has begun its 3 s; the request comes in behind it
+  await r.callNow("agent.permission.before", ask("perm-2"));
+  const t0 = Date.now();
+  while (!r.appended.some((a) => a.item.kind === "awt-resend") && Date.now() - t0 < 2000) await new Promise((x) => setTimeout(x, 50));
+  assert.ok(r.appended.some((a) => a.item.kind === "awt-resend"), "the resend note landed within 2 s, while the turn job still holds the lane: " + r.logs.join("\n"));
+  await r.settled();
+  assert.ok(dir);
+});
+
+test("C46 a job that runs out of time sends no late compaction brief", async () => {
+  // AWT_COMPACT_BRIEF=1; the first awt call of the turn job hangs (60 s) past AWT_DETACH_MS (1.5 s). The job is dropped; its leftover code must not
+  // go on to read the brief and send it (55f3d93: the nested `within` had a signal of its own, so the brief went out late).
+  const s = slowAwt(60, true);
+  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "20000", AWT_DETACH_MS: "1500", AWT_COMPACT_BRIEF: "1" }, WS);
+  const dir = (await r.call("agent.open.before", openReq("agt_1"))).env.AWT_DIR as string;
+  const agent = agentPayload("agt_1");
+  r.awt(dir, "note", "before compact");
+  const e = (seq: number, item: Record<string, unknown>) => ({ provider: "claude", item, seqStart: seq, seqEnd: seq });
+  r.pages.set("agt_1", { entries: [e(1, { type: "user_message", text: "/compact" }), e(2, { type: "compaction", status: "completed", trigger: "manual" }), e(3, { type: "assistant_message", text: "done" })] });
+  await r.callNow("agent.turn.before", { agent, turnId: "t1" });
+  s.slow();
+  await r.callNow("agent.turn.after", { agent, turnId: "t1", outcome: completed, timeline: [] });
+  await r.settled();
+  await new Promise((x) => setTimeout(x, 1500)); // what a zombie would still do
+  assert.ok(r.logs.some((l) => l.includes("agent.turn.after exceeded 1500 ms")), r.logs.join("\n"));
+  assert.deepEqual(r.sent, [], "no brief after the job's deadline");
+});
+
+test("C47 the pipe's turn row carries the time the turn ended, not the time its job ran", async () => {
+  const s = slowAwt(3, true);
+  const r = mk({ AWT_BIN: s.bin, AWT_TIMEOUT_MS: "20000", AWT_HOOK_MS: "20000", AWT_PIPE: "1" }, WS);
+  await r.call("agent.open.before", openReq("agt_1"));
+  const agent = agentPayload("agt_1");
+  await r.callNow("agent.turn.before", { agent, turnId: "t1" });
+  s.slow();
+  await r.callNow("agent.turn.after", { agent, turnId: "t1", outcome: completed, timeline: [] }); // its job takes 3 s
+  await r.callNow("agent.turn.before", { agent, turnId: "t2" });
+  await r.callNow("agent.turn.after", { agent, turnId: "t2", outcome: completed, timeline: [] }); // queued behind turn 1's job
+  const hookEnd = Date.now();
+  await r.settled();
+  await r.idle();
+  const dir = join(r.store, "log", "paseo");
+  const rows = readFileSync(join(dir, "agt_1.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).raw).filter((x) => x.event === "turn");
+  const t2 = rows.find((x) => x.turnId === "t2");
+  assert.ok(t2, JSON.stringify(rows));
+  assert.ok(Date.parse(t2.endedAt) <= hookEnd, `endedAt ${t2.endedAt} is after the hook returned (${new Date(hookEnd).toISOString()})`);
 });
 
 test("C43 a job that outlives AWT_DETACH_MS is dropped with a log line; the agent's next job still runs", async () => {

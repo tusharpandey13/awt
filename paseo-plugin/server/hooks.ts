@@ -267,11 +267,17 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
    * belongs to a hook that has already returned.
    */
   const lanes = new Map<string, Promise<void>>();
-  const defer = (lane: string, what: string, ctx: PluginHookContext, job: (live: PluginHookContext) => Promise<void>): void => {
-    const live: PluginHookContext = { ...ctx, signal: new AbortController().signal };
-    const tail = (lanes.get(lane) ?? Promise.resolve()).then(() => within<void>(cfg, undefined, log, what, undefined, () => job(live), cfg.detachMs));
+  /** The detect job of each permission request still waiting for its answer hook, so `permission.after` can run behind it. */
+  const detects = new Map<string, Promise<void>>();
+  const defer = (lane: string, what: string, ctx: PluginHookContext, job: (live: PluginHookContext) => Promise<void>): Promise<void> => {
+    // The job's signal is aborted when the job ends, by its deadline or not: a nested `within` in it then stops with the job, and an awt call it
+    // still starts is refused, so a dropped job leaves no late side effect (a compaction brief) behind.
+    const ac = new AbortController();
+    const live: PluginHookContext = { ...ctx, signal: ac.signal };
+    const tail = (lanes.get(lane) ?? Promise.resolve()).then(() => within<void>(cfg, ac.signal, log, what, undefined, () => job(live), cfg.detachMs)).finally(() => ac.abort());
     lanes.set(lane, tail);
     void tail.then(() => { if (lanes.get(lane) === tail) lanes.delete(lane); });
+    return tail;
   };
   /** Resolves when every detached job handed in so far (and any handed in meanwhile) has finished. */
   const settled = async (): Promise<void> => { while (lanes.size) await Promise.all([...lanes.values()]); };
@@ -402,7 +408,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     try {
       return await within(cfg, ctx.signal, log, "compaction brief", false, async () => {
         const r = await tree.onNode(`paseo:agent/${id}`, (node) => awt(cfg, node, ["resume"], id));
-        if (!r || r.code !== 0 || !r.stdout.trim()) return false;
+        if (!r || r.code !== 0 || !r.stdout.trim() || ctx.signal.aborted) return false; // a job that ran out of time sends no late brief
         if (c.seq !== null) compacted.set(id, c.seq);
         try {
           await ctx.paseo.agents.ref(id).send(afterCompaction(r.stdout));
@@ -511,13 +517,14 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   add(server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, hookCtx) => {
     const started = turnStart.get(agent.id);
     turnStart.delete(agent.id);
+    const endedMs = Date.now(); // the turn's end, not the time its job gets to run
     // Returns at once; the work below runs detached, in order per agent (see `defer`).
     defer(`agent:${agent.id}`, "agent.turn.after", hookCtx, async (ctx) => {
     const model = await models.of(agent, ctx); // re-read every turn: a model switch shows in the writes that follow
     // The Paseo pipe: this turn's outcome and model, for the store. Detached: it never delays or fails the turn.
     if (pipe.on) {
-      const ev = { event: "turn" as const, eid: `turn:${agent.id}:${turnId ?? started ?? Date.now()}`, agentId: agent.id, turnId: turnId ?? undefined, provider: agent.provider, model,
-        startedAt: started === undefined ? undefined : new Date(started).toISOString(), endedAt: new Date().toISOString(), outcome: outcome.kind,
+      const ev = { event: "turn" as const, eid: `turn:${agent.id}:${turnId ?? started ?? endedMs}`, agentId: agent.id, turnId: turnId ?? undefined, provider: agent.provider, model,
+        startedAt: started === undefined ? undefined : new Date(started).toISOString(), endedAt: new Date(endedMs).toISOString(), outcome: outcome.kind,
         code: outcome.kind === "failed" ? outcome.error.code : undefined };
       pipe.add(ev, true);
     }
@@ -618,8 +625,12 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     const mine = answeredByPlugin.delete(`${agent.id}:${requestId}`);
     pipe.add({ event: "permission_resolved", eid: `permres:${agent.id}:${requestId}`, agentId: agent.id, requestId, decision: resolution.behavior, decidedBy: mine ? "plugin" : "person", ts: new Date().toISOString() });
     // A person denied a request awt recorded as begun: that call never ran, so the effect goes back to not-sent (awt: phase "denied"). A restart forgets the pending requests, and such an effect stays begun for `effect mark`.
-    // `asked` is read inside the job: it runs after the agent's earlier jobs, among them the `permission.before` record of this very request.
+    // `asked` is read inside the job, after the detect job of this very request (`permission.before`) has finished.
+    const detectKey = `${agent.id}:${requestId}`;
+    const detected = detects.get(detectKey);
+    detects.delete(detectKey);
     defer(`agent:${agent.id}`, "agent.permission.after", ctx, async (live) => {
+      await detected;
       const ev = asked.get(requestId);
       asked.delete(requestId);
       if (!ev || resolution?.behavior !== "deny") return;
@@ -634,6 +645,25 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   // node dir, which is always outside its cwd. Anything else (another node, AWT_ROOT, a symlink out, `..`, shell) is left for the person.
   add(server.addHook("agent.permission.before", async ({ agent, request }, ctx) => {
     pipe.add({ event: "permission", eid: `perm:${agent.id}:${request.id}`, agentId: agent.id, requestId: request.id, provider: agent.provider, tool: request.name, target: permissionTarget(request), ts: new Date().toISOString() });
+    // Detected effects: a shell or MCP request that awt labels as outbound is recorded; a resend is left for the person with a note. Never denies.
+    // Detached, in a lane of its own: the resend note must not wait behind the agent's earlier jobs (a turn's work can take minutes under load), or
+    // the person approves a resend before the warning lands. Handed in before the answer is awaited, so `permission.after` (which waits for it) cannot get ahead.
+    detects.set(`${agent.id}:${request.id}`, defer(`detect:${agent.id}`, "agent.permission.before detect", ctx, async (live) => {
+      await safe(log, "agent.permission.before detect", undefined, async () => withModel(await models.of(agent, live), async () => {
+        const ev = permissionEvent(agent, request);
+        if (!ev) return;
+        const node = await tree.find(`paseo:agent/${agent.id}`);
+        if (!node) return;
+        const r = await awt(cfg, node, ["ingest", "--event", "--hook"], agent.id, JSON.stringify(ev));
+        if (r.code === 0) {
+          asked.set(request.id, ev);
+          if (asked.size > 200) asked.delete(asked.keys().next().value!);
+        }
+        const reason = r.code === 0 ? resendReason(r.stdout) : null;
+        if (reason) await live.paseo.agents.ref(agent.id).timeline.append({ type: "plugin", id: `${RESEND_KIND}.${request.id}`, kind: RESEND_KIND, version: RESEND_VERSION, data: { reason: cut(clean(reason), 600) } });
+      }));
+    }));
+    if (detects.size > 200) detects.delete(detects.keys().next().value!);
     // The answer comes first and under the short hook deadline (`cfg.hookMs`): an agent waits on it, and it needs no awt call when the node is known. On expiry the request is left for the person.
     await within(cfg, ctx.signal, log, "agent.permission.before", undefined, async () => {
       if (isOwnTool(request)) {
@@ -652,23 +682,6 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
         throw error;
       }
     }, cfg.hookMs);
-    // Detected effects: a shell or MCP request that awt labels as outbound is recorded; a resend is left for the person with a note. Never denies.
-    // Detached, in the agent's lane, ahead of the `permission.after` job that reads `asked` for this request.
-    defer(`agent:${agent.id}`, "agent.permission.before detect", ctx, async (live) => {
-      await safe(log, "agent.permission.before detect", undefined, async () => withModel(await models.of(agent, live), async () => {
-        const ev = permissionEvent(agent, request);
-        if (!ev) return;
-        const node = await tree.find(`paseo:agent/${agent.id}`);
-        if (!node) return;
-        const r = await awt(cfg, node, ["ingest", "--event", "--hook"], agent.id, JSON.stringify(ev));
-        if (r.code === 0) {
-          asked.set(request.id, ev);
-          if (asked.size > 200) asked.delete(asked.keys().next().value!);
-        }
-        const reason = r.code === 0 ? resendReason(r.stdout) : null;
-        if (reason) await live.paseo.agents.ref(agent.id).timeline.append({ type: "plugin", id: `${RESEND_KIND}.${request.id}`, kind: RESEND_KIND, version: RESEND_VERSION, data: { reason: cut(clean(reason), 600) } });
-      }));
-    });
   }));
   return Object.assign(() => (pipe.flush(), removers.forEach((r) => r())), { settled, idle: async () => { await settled(); await pipe.idle(); await settled(); } });
 }
