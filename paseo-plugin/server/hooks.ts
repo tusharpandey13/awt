@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -156,6 +156,25 @@ export function insideNode(node: string, targets: string[]): boolean {
 
 const UNASSIGNED = "unassigned";
 const short = (id: string) => id.replace(/[^A-Za-z0-9]/g, "").slice(0, 8) || "agent";
+/** An archive's takeover claim: `by` = `archive:<id>`, `ts` = ms since epoch. It is held across two awt calls (each bounded by `detachMs`, 30 s by default), so older than 2 minutes means a dead archive. */
+const ARCHIVE_CLAIM = "archive:";
+const ARCHIVE_CLAIM_STALE_MS = 120_000;
+/** How long a takeover waits for a live archive's claim to clear (bounded again by `cfg.timeoutMs`). */
+const ARCHIVE_CLAIM_WAIT_MS = 5000;
+/** Age of a claim: its `ts` file, else the directory's mtime; Infinity-safe (0 when unreadable, so an unreadable claim is never stale). */
+const claimAge = (claim: string): number => {
+  try {
+    const ts = Number(readFileSync(join(claim, "ts"), "utf8"));
+    if (Number.isFinite(ts) && ts > 0) return Date.now() - ts;
+  } catch {
+    /* fall through to the directory time */
+  }
+  try {
+    return Date.now() - statSync(claim).mtimeMs;
+  } catch {
+    return 0;
+  }
+};
 const sha = (s: string) => createHash("sha1").update(s).digest("hex").slice(0, 16);
 
 /** Every hook is wrapped: a failure is logged and the agent carries on without awt. */
@@ -473,11 +492,11 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
    * the takeover is a claim, an exclusive mkdir named for the holder being replaced. Returns the node, or null when the agent gets a
    * node of its own.
    */
-  const adoptByRole = async (agent: { id: string; labels?: Readonly<Record<string, string>> | null }, key: string): Promise<string | null> => {
+  const adoptByRole = async (agent: { id: string; labels?: Readonly<Record<string, string>> | null }, key: string, tries = 0): Promise<string | null> => {
     const role = seatRole(agent.labels);
     if (!role) return null;
     const replaces = agent.labels?.[REPLACES_LABEL]?.trim();
-    const nodes = await tree.roleNodes();
+    const nodes = await tree.roleNodes(tries > 0 ? 0 : 5000);
     let held: RoleNode | undefined;
     if (replaces) {
       held = nodes.find((n) => n.holders.includes(`paseo:agent/${replaces}`));
@@ -494,6 +513,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     }
     if (!held) return null;
     if (!isGone(held, !!replaces)) {
+      // The scan may be a few seconds old (an archive can have landed since): an explicit replacement looks once more on a fresh scan before it refuses.
+      if (replaces && tries === 0) return adoptByRole(agent, key, 1);
       log(`awt plugin: agent ${agent.id} asked for ${held.abs} but its holder is still live; opening a node of its own`);
       return null;
     }
@@ -508,6 +529,26 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
         mine = readFileSync(join(claim, "by"), "utf8") === agent.id; // this agent's own earlier attempt that did not finish
       } catch {
         /* unreadable: not mine */
+      }
+      // R4-1/R4-2: an archive's claim (or one whose owner is not written yet) is short-lived: wait for it to clear, re-scan, retry once.
+      // A claim older than ARCHIVE_CLAIM_STALE_MS (a dead archive's) is stale: remove it and take the node.
+      let owner = "";
+      try {
+        owner = readFileSync(join(claim, "by"), "utf8");
+      } catch {
+        /* no owner written (yet) */
+      }
+      if (!mine && (owner === "" || owner.startsWith(ARCHIVE_CLAIM))) {
+        if (claimAge(claim) > ARCHIVE_CLAIM_STALE_MS) {
+          log(`awt plugin: agent ${agent.id}: the archive claim on ${held.abs} is stale; removing it`);
+          rmSync(claim, { recursive: true, force: true });
+          return tries < 3 ? adoptByRole(agent, key, tries + 1) : null;
+        }
+        if (tries < 2) {
+          const until = Date.now() + Math.min(ARCHIVE_CLAIM_WAIT_MS, cfg.timeoutMs);
+          while (existsSync(claim) && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+          if (!existsSync(claim)) return adoptByRole(agent, key, tries + 1);
+        }
       }
       if (!mine) {
         log(`awt plugin: agent ${agent.id} lost the takeover of ${held.abs} (${error instanceof Error ? error.message : String(error)}); opening a node of its own`);
@@ -528,8 +569,11 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     return held.abs;
   };
 
+  /** Whether each agent seen at open is a seat (the archive hook's payload may carry no labels). */
+  const seatKind = new Map<string, boolean>();
   const makeAgentNode = async (agent: AgentInfo, ctx?: PluginHookContext): Promise<string> => {
     const key = `paseo:agent/${agent.id}`;
+    if (agent.labels) seatKind.set(agent.id, !!seatRole(agent.labels));
     const existing = await tree.find(key, 5000); // the open hook's lookup just scanned: no second scan
     if (existing) return existing;
     if (tree.isDuplicate(key)) throw new Error(`key ${key} is carried by more than one node`);
@@ -783,9 +827,12 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       const model = await models.of(agent, live);
       await safe(log, "agent.archive.after", undefined, () => withModel(model, async () => {
         // N1: a role node is closed only by its CURRENT holder's archive. A former holder (replaced seat) that is archived leaves the live replacement's node alone.
-        const rows = await tree.roleNodes(0);
-        if (!tree.lastScanOk) {
-          // F1: the holder cannot be read, so the node cannot be proven closable; leave it alone rather than close a live replacement's node.
+        const { rows, ok } = await tree.roleScan(0);
+        // The archive hook's agent payload carries no labels: use what the open saw. An agent not known to be a non-seat (e.g. after a restart) counts as a seat.
+        const isSeat = seatKind.get(agent.id) ?? true;
+        if (!ok && isSeat) {
+          // F1/R4-3: only a seat can have been replaced. Its holder cannot be read, so the node cannot be proven closable; leave it alone
+          // rather than close a live replacement's node. Any other agent's node is closed through the cached key as before.
           log(`awt plugin: agent ${agent.id} archived; the node scan failed, so its holder is unknown and the node is left as it is`);
           return;
         }
@@ -803,6 +850,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
         try {
           mkdirSync(dirname(claim), { recursive: true });
           mkdirSync(claim);
+          writeFileSync(join(claim, "by"), `${ARCHIVE_CLAIM}${agent.id}`); // R4-1: a takeover that meets this claim waits for it to clear
+          writeFileSync(join(claim, "ts"), String(Date.now())); // R4-2: a claim older than ARCHIVE_CLAIM_STALE_MS is a dead archive's
         } catch (error) {
           log(`awt plugin: agent ${agent.id} archived; a takeover holds or held the claim on ${held.abs} (${error instanceof Error ? error.message : String(error)}), so the node is left as it is`);
           return;
