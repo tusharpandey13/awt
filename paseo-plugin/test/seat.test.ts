@@ -381,7 +381,9 @@ test("R4-3b a scan that exits 0 with output that does not parse is a failed scan
 test("R5-2 a replacement waits for the archive in flight before it joins the lane: the node is carried over and a bystander in the workspace still gets its AWT_DIR at the production hook deadline", { timeout: 60000 }, async () => {
   const g = gated("status");
   const r = mk({ AWT_BIN: g.bin, AWT_HOOK_MS: "1200", AWT_TIMEOUT_MS: "20000" }, WS); // 1200 ms is the production hook deadline
-  const first = await dirOf(r, "seat_1", seat());
+  await r.callNow("agent.open.before", openReq("seat_1", { labels: seat(), workspaceId: "wks_1" })); // on a loaded host this returns at the 1200 ms deadline without AWT_DIR: the node is found after settled()
+  await r.settled();
+  const first = join(r.root, r.nodes().find((n: any) => n.role === "backend:G3").path);
   writeFileSync(g.flag, ""); // the archive takes its claim, then its `status done` is held: the archive is in flight
   void r.callNow("agent.archive.after", { agent: agentPayload("seat_1"), archivedAt: "2026-12-22T00:00:00Z" });
   await until("the archive's claim", () => existsSync(join(first, ".awt", "claims", claimName("seat_1"))));
