@@ -388,7 +388,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   /** The last open.before work per agent, finished or not. */
   const opening = new Map<string, Promise<void>>();
   /** Waits for an open and a creation in flight, for at most `cfg.timeoutMs`; after that the caller carries on and reports what it finds. */
-  const settled = async (id: string) => {
+  const settledOpen = async (id: string) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([(async () => { await opening.get(id); await creating.get(id)?.catch(() => {}); })(), new Promise((r) => (timer = setTimeout(r, cfg.timeoutMs)))]);
@@ -472,7 +472,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     description: "Print the awt brief for this agent's node: goal, lineage, rules, state, open questions. Call it first.",
     input: z.object({}),
     async execute(_input, context) {
-      await settled(context.agent.id); // an open that timed out is still making the node
+      await settledOpen(context.agent.id); // an open that timed out is still making the node
       const r = await tree.onNode(`paseo:agent/${context.agent.id}`, (node) => awt(cfg, node, ["resume"], context.agent.id));
       if (!r) return { text: "No awt node for this agent yet (it may still be being made: call again in a moment).", isError: true };
       return r.code === 0 ? { text: r.stdout } : { text: r.stderr || "awt resume failed", isError: true };
@@ -487,7 +487,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     input: z.object({ query: z.string().min(1), limit: z.number().int().positive().optional() }),
     async execute(input, context) {
       const fail = (m: string) => ({ text: `awt find failed: ${m.trim().split("\n")[0] || "no output"}`.slice(0, 300), isError: true });
-      await settled(context.agent.id);
+      await settledOpen(context.agent.id);
       const r = await tree.onNode(`paseo:agent/${context.agent.id}`, (node) =>
         awt(cfg, node, ["find", `--like=${input.query}`, ...(input.limit ? ["--limit", String(input.limit)] : [])], context.agent.id));
       if (!r) return fail("no awt node for this agent yet");
