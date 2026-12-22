@@ -23,15 +23,16 @@ function walk(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-test("C30 hook storm: 100 agents, each opened twice at once, every agent ends with exactly one node", async () => {
+test("C30 hook storm: 100 agents, each opened twice at once, every agent ends with exactly one node", { timeout: 300000 }, async () => {
+  const SETTLE_MS = 240000; // R5-1: alone it takes 46-59 s; under a loaded full suite the default settle bound (60 s) is crossed
   // The live deadline: under load some opens give up and pass through without AWT_DIR (degraded, allowed); create.after,
   // which has no deadline, then makes the node. What must hold whatever the load: one node per agent, and any AWT_DIR handed
   // out is that node.
   const r = mk({ AWT_TIMEOUT_MS: "120000", AWT_HOOK_MS: "1200" }, WS);
   const ids = Array.from({ length: 100 }, (_, i) => `agt_${i}`);
   const outs = await Promise.all(ids.map(async (id) => {
-    const two = await Promise.all([r.call("agent.open.before", openReq(id)), r.call("agent.open.before", openReq(id))]);
-    await r.call("agent.create.after", { agent: agentPayload(id) });
+    const two = await Promise.all([r.call("agent.open.before", openReq(id), SETTLE_MS), r.call("agent.open.before", openReq(id), SETTLE_MS)]);
+    await r.call("agent.create.after", { agent: agentPayload(id) }, SETTLE_MS);
     return two;
   }));
   const nodes = r.nodes();

@@ -193,6 +193,11 @@ export class Tree {
     return this.roleRows;
   }
 
+  /** Milliseconds since the last tree scan finished (Infinity before the first). */
+  scanAgeMs(): number {
+    return this.scannedAt ? Date.now() - this.scannedAt : Infinity;
+  }
+
   /** `roleNodes()` with the scan's verdict read in the same step (no await between the rows and `ok`). */
   async roleScan(maxAgeMs = 5000): Promise<{ rows: RoleNode[]; ok: boolean }> {
     if (Date.now() - this.scannedAt > maxAgeMs) await this.scan();

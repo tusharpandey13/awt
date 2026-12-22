@@ -86,6 +86,8 @@ def nomodel(text):
             text = text.replace(pre + "awt find --like " + q + "a sentence" + q + " | " + pre + "awt list", pre + "awt list | " + pre + "awt find <term>")  # the brief footer changed after v0.3.1
     text = re.sub(r"^Rules: .*\n", "", text, flags=re.M)  # the brief gained a fixed rules line
     text = re.sub(r'Rules: [^"\\\n]*\\n', "", text)  # the same line inside a JSON string
+    text = re.sub(r', "role": null, "parent": null', "", text)  # A4: node.role/node.parent and list rows (#54), neutral values only
+    text = re.sub(r', "open_notes": \[\]', "", text)  # A4: resume --json open_notes, neutral value only
     return re.sub(r', "run": null', "", re.sub(r', "model": "unknown:legacy"', "", text))  # list rows gained `run` (child nodes)
 
 

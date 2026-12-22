@@ -45,7 +45,8 @@ export interface Rig {
   runtime: Map<string, string | null>;
   /** The environment the plugin was started with; edit it, then `restart()`, to change the plugin's config. */
   env: Record<string, string | undefined>;
-  call(name: string, payload: unknown): Promise<any>;
+  /** `settleMs` bounds the wait for the detached work (default: the plugin's own, `detachMs * 2`). */
+  call(name: string, payload: unknown, settleMs?: number): Promise<any>;
   /** The hook alone: returns when the hook does, with any detached work still running. */
   callNow(name: string, payload: unknown): Promise<any>;
   /** Resolves when all detached hook work handed in so far is done. */
@@ -109,11 +110,11 @@ export function rig(extraEnv: Record<string, string | undefined> = {}, workspace
     env, tmp, root, store: join(tmp, "store"), runtime, models: runtime, idle: () => stop.idle(), projectsFile, writeProjects: (rows) => writeFileSync(projectsFile, JSON.stringify(rows)), logs, sent, said, pages, items, answered, appended, failAppend, failRespond, refetchOpts, failRefetch, sendMode, hooks,
     restart: () => (hooks.clear(), void start()),
     // The after-hooks return at once and run their awt work detached; `call` waits for that work too, so a test sees the finished effect.
-    call: async (name, payload) => {
+    call: async (name, payload, settleMs) => {
       const h = hooks.get(name);
       if (!h) throw new Error("no hook " + name);
       const out = await h(payload, ctx);
-      await stop.settled();
+      await stop.settled(settleMs);
       return out;
     },
     callNow: async (name, payload) => {

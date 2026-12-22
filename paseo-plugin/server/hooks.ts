@@ -160,7 +160,7 @@ const short = (id: string) => id.replace(/[^A-Za-z0-9]/g, "").slice(0, 8) || "ag
 const ARCHIVE_CLAIM = "archive:";
 const ARCHIVE_CLAIM_STALE_MS = 120_000;
 /** How long a takeover waits for a live archive's claim to clear (bounded again by `cfg.timeoutMs`). */
-const ARCHIVE_CLAIM_WAIT_MS = 5000;
+const ARCHIVE_CLAIM_WAIT_MS = 1000; // R5-2: only a cross-instance fallback; this instance's own archive is awaited before the lane (`archiving`)
 /** Age of a claim: its `ts` file, else the directory's mtime; Infinity-safe (0 when unreadable, so an unreadable claim is never stale). */
 const claimAge = (claim: string): number => {
   try {
@@ -304,6 +304,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   const lanes = new Map<string, Promise<void>>();
   /** The detect job of each permission request still waiting for its answer hook, so `permission.after` can run behind it. */
   const detects = new Map<string, Promise<void>>();
+  /** R5-2: the deferred archive job of each agent still running. A seat that replaces one awaits it before it joins the workspace lane. */
+  const archiving = new Map<string, Promise<void>>();
   const defer = (lane: string, what: string, ctx: PluginHookContext, job: (live: PluginHookContext) => Promise<void>): Promise<void> => {
     // The job's signal is aborted when the job ends, by its deadline or not: a nested `within` in it then stops with the job, and an awt call it
     // still starts is refused, so a dropped job leaves no late side effect (a compaction brief) behind.
@@ -448,14 +450,27 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     const running = creating.get(agent.id);
     if (running) return running;
     const laneKey = agent.workspaceId ?? `cwd:${agent.cwd}`;
+    // R5-2b: a seat that replaces an agent whose archive is still in flight here waits for that archive (bounded) BEFORE it joins the lane,
+    // so the takeover sees `status done` at once and agents opening in the same workspace are not held behind the wait.
+    const replaced = agent.labels?.[REPLACES_LABEL]?.trim();
+    const pending = replaced && seatRole(agent.labels) ? archiving.get(replaced) : undefined;
     // The caller's model (withModel) travels with the `.then` callback.
-    const run = (lane.get(laneKey) ?? Promise.resolve()).catch(() => {}).then(() => detached(() => makeAgentNode(agent, ctx)));
-    const mine = run.finally(() => {
+    const joinLane = (): Promise<string> => {
+      const run = (lane.get(laneKey) ?? Promise.resolve()).catch(() => {}).then(() => detached(() => makeAgentNode(agent, ctx)));
+      const inLane: Promise<string> = run.finally(() => {
+        if (lane.get(laneKey) === inLane) lane.delete(laneKey);
+      });
+      lane.set(laneKey, inLane);
+      return inLane;
+    };
+    const waitArchive = (p: Promise<void>): Promise<void> => {
+      let timer: NodeJS.Timeout | undefined;
+      return Promise.race([p.catch(() => {}), new Promise<void>((r) => { timer = setTimeout(r, cfg.timeoutMs); })]).finally(() => clearTimeout(timer));
+    };
+    const mine: Promise<string> = (pending ? waitArchive(pending).then(joinLane) : joinLane()).finally(() => {
       if (creating.get(agent.id) === mine) creating.delete(agent.id);
-      if (lane.get(laneKey) === mine) lane.delete(laneKey);
     });
     creating.set(agent.id, mine);
-    lane.set(laneKey, mine);
     mine.catch(() => {}); // a failure reaches the callers; an abandoned creation must not be an unhandled rejection
     return mine;
   };
@@ -514,7 +529,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
     if (!held) return null;
     if (!isGone(held, !!replaces)) {
       // The scan may be a few seconds old (an archive can have landed since): an explicit replacement looks once more on a fresh scan before it refuses.
-      if (replaces && tries === 0) return adoptByRole(agent, key, 1);
+      // R5-2c: skipped when the scan is only just made (the open's own lookup): it cannot be stale.
+      if (replaces && tries === 0 && tree.scanAgeMs() > 250) return adoptByRole(agent, key, 1);
       log(`awt plugin: agent ${agent.id} asked for ${held.abs} but its holder is still live; opening a node of its own`);
       return null;
     }
@@ -539,7 +555,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
         /* no owner written (yet) */
       }
       if (!mine && (owner === "" || owner.startsWith(ARCHIVE_CLAIM))) {
-        if (claimAge(claim) > ARCHIVE_CLAIM_STALE_MS) {
+        // R5-3: the bound follows the job deadline (two awt calls, each bounded by detachMs), so a live archive is never called stale.
+        if (claimAge(claim) > Math.max(ARCHIVE_CLAIM_STALE_MS, 2 * cfg.detachMs + 10_000)) {
           log(`awt plugin: agent ${agent.id}: the archive claim on ${held.abs} is stale; removing it`);
           rmSync(claim, { recursive: true, force: true });
           return tries < 3 ? adoptByRole(agent, key, tries + 1) : null;
@@ -678,6 +695,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   add(server.addHook("agent.open.before", async ({ request }, ctx) => {
     if (request.purpose !== "interactive") return request;
     withDir.delete(request.agentId);
+    seatKind.set(request.agentId, !!seatRole(request.labels)); // R5-4: every open knows its kind, new or reopened; the archive reads it
     const labelled = parentFromLabels(request.labels);
     if (labelled) parents.set(request.agentId, labelled);
     const key = `paseo:agent/${request.agentId}`;
@@ -823,13 +841,14 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
   }));
 
   add(server.addHook("agent.archive.after", async ({ agent }, ctx) => {
-    defer(`agent:${agent.id}`, "agent.archive.after", ctx, async (live) => {
+    const job = defer(`agent:${agent.id}`, "agent.archive.after", ctx, async (live) => {
       const model = await models.of(agent, live);
       await safe(log, "agent.archive.after", undefined, () => withModel(model, async () => {
         // N1: a role node is closed only by its CURRENT holder's archive. A former holder (replaced seat) that is archived leaves the live replacement's node alone.
         const { rows, ok } = await tree.roleScan(0);
         // The archive hook's agent payload carries no labels: use what the open saw. An agent not known to be a non-seat (e.g. after a restart) counts as a seat.
         const isSeat = seatKind.get(agent.id) ?? true;
+        seatKind.delete(agent.id); // R5-4: the decision is made; the map does not grow
         if (!ok && isSeat) {
           // F1/R4-3: only a seat can have been replaced. Its holder cannot be read, so the node cannot be proven closable; leave it alone
           // rather than close a live replacement's node. Any other agent's node is closed through the cached key as before.
@@ -862,6 +881,11 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
           rmSync(claim, { recursive: true, force: true }); // so a later explicit replacement of this holder still works
         }
       }));
+    });
+    // R5-2a: a seat that replaces this agent awaits the job (see agentNode).
+    archiving.set(agent.id, job);
+    void job.finally(() => {
+      if (archiving.get(agent.id) === job) archiving.delete(agent.id);
     });
   }));
 
