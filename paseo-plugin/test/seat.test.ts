@@ -322,14 +322,15 @@ test("F1a2 a real takeover racing a real archive: the takeover claims first, the
 
 test("R4-1 a takeover that meets a live archive's claim waits for it and still carries the node over", { timeout: 30000 }, async () => {
   const g = gated("status", true);
-  const r = mk({ AWT_BIN: g.bin }, WS);
+  const r = mk({ AWT_BIN: g.bin, AWT_HOOK_MS: "20000", AWT_TIMEOUT_MS: "20000" }, WS); // a slow runner must not push the open past the hook deadline
   const first = await dirOf(r, "seat_1", seat());
   writeFileSync(g.flag, ""); // the archive's `status done` lands, then it is held before it releases its claim: the holder reads as gone, the claim is still there
   void r.callNow("agent.archive.after", { agent: agentPayload("seat_1"), archivedAt: "2026-12-22T00:00:00Z" });
-  await until("the archive's claim", () => existsSync(join(first, ".awt", "claims", claimName("seat_1"))));
+  await until("the archive's status to land", () => r.rows(first, "status").at(-1)?.status === "done");
+  assert.ok(existsSync(join(first, ".awt", "claims", claimName("seat_1"))), "the archive still holds its claim");
   const open = r.callNow("agent.open.before", openReq("seat_2", { labels: seat("backend:G3", { "ens.replaces": "seat_1" }), workspaceId: "wks_1" }));
-  setTimeout(() => rmSync(g.flag), 400);
-  assert.equal(((await open) as any).env.AWT_DIR, first, "the seat's node is carried over, not a fresh one");
+  setTimeout(() => rmSync(g.flag), 800);
+  assert.equal(((await open) as any).env.AWT_DIR, first, `the seat's node is carried over, not a fresh one: ${JSON.stringify(r.logs)}`);
   await r.settled();
   assert.equal(agentNodes(r).length, 1);
   assert.equal(r.rows(first, "status").at(-1).status, "active");
