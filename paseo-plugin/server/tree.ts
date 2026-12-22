@@ -33,7 +33,15 @@ export type RoleNode = NodeRow & { abs: string; holders: string[] };
 export const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
 export const cut = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n - 1).trimEnd() + "~");
 
+/** The patterns awt refuses in a node name (its secret scan), so a title that matches one gets the neutral name, as awt's own fallback does. */
+export const SECRET_RX = [/AKIA[0-9A-Z]{16}/, /gh[pousr]_[A-Za-z0-9]{36,}/, /github_pat_[A-Za-z0-9_]{20,}/, /xox[abprs]-[A-Za-z0-9-]{10,}/, /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/];
+
 export class Tree {
+  /** True when this key was ever placed on a node (this process or an earlier run), even if the node has since moved: such an agent is looked up, never made again. */
+  seen(key: string): boolean {
+    return this.persisted.has(key) || this.keys.has(key);
+  }
+
   private readonly keys = new Map<string, string>();
   /** Keys that more than one node carries. They resolve to nothing, so no agent is steered to a node it may not own. */
   private duplicated = new Set<string>();

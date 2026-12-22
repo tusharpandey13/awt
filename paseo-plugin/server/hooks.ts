@@ -8,7 +8,7 @@ import { awt, detached, parseJson, withModel, withSignal } from "./awt.js";
 import type { AwtConfig } from "./config.js";
 import { readConfig } from "./config.js";
 import { COMPACTED_MARK, NUDGE, afterCompaction, withBlock } from "./prompt.js";
-import { Tree, clean, cut, type RoleNode } from "./tree.js";
+import { SECRET_RX, Tree, clean, cut, type RoleNode } from "./tree.js";
 import { readProjects } from "./projects.js";
 import { readReceipt } from "./receipt.js";
 import { Pipe } from "./pipe.js";
@@ -721,14 +721,16 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, env:
       // still being created has no snapshot to read; reopening one does, for at most OPEN_REFRESH_MS.
       // Fast path: a brand-new plain agent in a workspace this plugin already placed an agent in gets its node made in-process (no awt spawn,
       // no tree scan), so AWT_DIR is in the answer however loaded the host is. awt runs over it in the background (brief, refs).
-      const fastUnder = request.reason === "create" && request.workspaceId && !labelled && !seatRole(request.labels) && !tree.known(key) ? fastParent.get(request.workspaceId) : undefined;
+      const fastUnder = request.reason === "create" && request.workspaceId && !labelled && !seatRole(request.labels) && !tree.seen(key) ? fastParent.get(request.workspaceId) : undefined;
       if (fastUnder) {
         const model = await models.of({ id: request.agentId, provider: request.provider, cwd: request.cwd, title: request.title }, ctx, false, OPEN_REFRESH_MS);
         modelNow = model;
-        const name = `agent-${short(request.agentId)}`;
+        const fallback = `agent-${short(request.agentId)}`;
+        const title = (request.title ?? "").trim() || fallback;
+        const named = cut(clean(title) || fallback, 60);
+        const name = SECRET_RX.some((rx) => rx.test(named)) ? fallback : named; // awt would refuse such a name and use the fallback
         const node = tree.makeFast(fastUnder, name, key, name, "agent work recorded", model);
         if (node) {
-          const title = (request.title ?? "").trim() || name;
           const mine: Promise<string> = detached(async () => {
             await withModel(model, async () => {
               await awt(cfg, fastUnder, ["init", "--kind", "agent", "--name", name, "--key", key, "--goal", name, "--done", "agent work recorded"]);
